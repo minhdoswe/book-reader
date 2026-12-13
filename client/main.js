@@ -619,7 +619,7 @@ function refreshHighlightsPanel() {
       <div class="hl-text">${esc(g.map((h) => h.text).join(' '))}</div>
       <div class="hl-foot"><span>Page ${g[0].page}</span><button class="hl-del" title="Delete">Delete</button></div>
     </div>`).join('')
-    : '<p class="hint">No highlights yet. Select some text, right-click, and pick a colour.</p>';
+    : '<p class="hint">No highlights yet. Select some text, then right-click it (on a phone, just lift your finger) and pick a colour.</p>';
 }
 
 $('#hl-list').addEventListener('click', async (e) => {
@@ -659,7 +659,9 @@ function selectionRect() {
   return r.width || r.height ? r : null;
 }
 
-function openCtxMenu(x, y, state) {
+// With `near` (a rect), the menu goes under it, clear of the phone's own
+// selection handles and toolbar, instead of at the pointer.
+function openCtxMenu(x, y, state, near = null) {
   ctxState = state;
   const inText = settings.mode === 'text';
   const existing = state.markId ? groupOf(state.markId) : overlapping(state.parts);
@@ -669,6 +671,12 @@ function openCtxMenu(x, y, state) {
   $('[data-cmd="translate"]', ctxMenu).hidden = !state.text;
   ctxMenu.hidden = false;
   const { offsetWidth: w, offsetHeight: h } = ctxMenu;
+  if (near) {
+    x = near.left + near.width / 2 - w / 2;
+    const below = near.bottom + 30;
+    const above = near.top - h - 60;
+    y = below + h < window.innerHeight - 8 ? below : above > 8 ? above : window.innerHeight - h - 8;
+  }
   ctxMenu.style.left = `${clamp(x, 8, window.innerWidth - w - 8)}px`;
   ctxMenu.style.top = `${clamp(y, 8, window.innerHeight - h - 8)}px`;
 }
@@ -687,6 +695,47 @@ vp.addEventListener('contextmenu', (e) => {
     markId: !text && mark ? mark.dataset.hl : null,
     rect: selectionRect() || mark?.getBoundingClientRect(),
   });
+});
+
+/* Phones and tablets have no right-click: open the same menu once a finger
+   selection stops changing, and when a highlight is tapped. */
+let lastPointer = 'mouse';
+document.addEventListener('pointerdown', (e) => { lastPointer = e.pointerType; }, true);
+const touchInput = () => lastPointer === 'touch' || lastPointer === 'pen';
+let touchSelTimer = 0;
+
+function touchSelectionState() {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount || !vp.contains(sel.anchorNode)) return null;
+  const text = sel.toString().replace(/\s+/g, ' ').trim();
+  const rect = selectionRect();
+  if (!text || !rect) return null;
+  return { text, parts: settings.mode === 'text' ? selectionToParts(textView) : [], markId: null, rect };
+}
+
+function scheduleTouchMenu() {
+  if (!touchInput()) return;
+  clearTimeout(touchSelTimer);
+  // A collapsed selection is ignored on purpose: tapping a menu button can
+  // clear it, and the menu must survive until the tap's click arrives.
+  if (window.getSelection()?.isCollapsed) return;
+  hideCtxMenu(); // out of the way while the handles are being dragged
+  touchSelTimer = setTimeout(() => {
+    const st = touchSelectionState();
+    if (st) openCtxMenu(0, 0, st, st.rect);
+  }, 350);
+}
+
+document.addEventListener('selectionchange', scheduleTouchMenu);
+vp.addEventListener('scroll', () => { if (!ctxMenu.hidden && touchInput()) scheduleTouchMenu(); }, { passive: true });
+
+vp.addEventListener('click', (e) => {
+  if (!touchInput()) return;
+  const mark = e.target.closest?.('mark.hl');
+  if (!mark || !window.getSelection()?.isCollapsed) return;
+  const rect = mark.getBoundingClientRect();
+  dictPopup.hidden = true;
+  openCtxMenu(0, 0, { text: mark.textContent.trim(), parts: [], markId: mark.dataset.hl, rect }, rect);
 });
 
 ctxMenu.addEventListener('mousedown', (e) => e.preventDefault()); // keep the text selection

@@ -95,6 +95,7 @@ PDF files are stored on disk (`DATA_DIR`, `/data` in Docker). Everything else is
 - **Aa**: theme (Light, Sepia, Gray, Dark, Black), font, size, line spacing, width, alignment, scroll or one-page layout, pronunciation voice.
 - **🌓** switches between light and dark.
 - **Select text, then right-click**: *Translate (define)*, *Highlight* (4 colours), *Remove highlight*, *Copy*.
+- **On a phone or tablet**: long-press a word (drag the handles to select more) and lift your finger; the same menu appears under the selection. Tap a highlight to recolour or remove it.
 - **🖍** lists all highlights. Click one to jump to it.
 - **Keyboard**: ← / → change page, `d` defines the selection, `h` highlights it yellow, `Esc` closes popups.
 

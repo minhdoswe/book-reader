@@ -1,0 +1,19 @@
+# Use the shared Caddy in /opt/caddy instead of this stack's own Caddy.
+# This stack's Caddy is not started; the app joins the "proxy" network as book-reader-app:3000.
+# Turn it on in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.shared-caddy.yml
+# then add a site block for DOMAIN to /opt/caddy/Caddyfile and reload Caddy.
+services:
+  caddy:
+    profiles: ["own-caddy"] # never started unless that profile is asked for
+
+  app:
+    networks:
+      default:
+      proxy:
+        aliases: [book-reader-app]
+
+networks:
+  proxy:
+    external: true
+    name: proxy

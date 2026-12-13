@@ -431,6 +431,13 @@ mark.hl.flash { animation: flash 1.2s ease 2; }
 .ctx-colors .c-blue { background: #7fbfff; }
 .ctx-colors .c-pink { background: #ff9cc5; }
 
+/* Finger-sized targets on touch screens */
+@media (pointer: coarse) {
+  .ctx-menu > button { padding: 12px 14px; font-size: 16px; }
+  .ctx-colors { gap: 12px; padding: 8px 14px; font-size: 16px; }
+  .dot { width: 32px; height: 32px; }
+}
+
 /* ---------------- Dictionary popup ---------------- */
 .dict-popup {
   position: fixed;
