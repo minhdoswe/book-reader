@@ -5,7 +5,7 @@
 // Data: freedictionaryapi.com (Wiktionary, with sub-senses and usage tags).
 // Fallback when that service is down: dictionaryapi.dev.
 
-import { pronounce, prepare, onNeuralStatus, neural } from './pronounce.js';
+import { pronounce, prepare, onNeuralStatus, neural, unlockAudio } from './pronounce.js';
 import { settings } from './settings.js';
 
 const PRIMARY = 'https://freedictionaryapi.com/api/v1/entries/en/';
@@ -331,6 +331,7 @@ export function renderResult(container, result, onLookup) {
   slowBtn.addEventListener('click', () => slowBtn.setAttribute('aria-pressed', slowBtn.getAttribute('aria-pressed') === 'true' ? 'false' : 'true'));
   container.querySelectorAll('.pron-btn').forEach((b) => {
     b.addEventListener('click', async () => {
+      unlockAudio(); // must happen inside the click, before anything is awaited
       const lang = b.dataset.lang;
       b.classList.add('busy');
       try {

@@ -34,6 +34,7 @@ function load() {
 }
 
 self.onmessage = async ({ data }) => {
+  if (data.type === 'ping') { self.postMessage({ type: 'pong' }); return; }
   if (data.type === 'load') {
     load().catch((err) => self.postMessage({ type: 'load-error', error: String(err?.message || err) }));
     return;

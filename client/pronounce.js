@@ -15,16 +15,47 @@ const VOICES = {
 };
 
 let ctx = null;
-const audioCtx = () => (ctx ||= new AudioContext());
+function audioCtx() {
+  if (!ctx || ctx.state === 'closed') ctx = new AudioContext();
+  return ctx;
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Call at the very start of a click handler, before any `await`: browsers
+ * only let a page (re)start its audio during the click itself.
+ */
+export function unlockAudio() {
+  const ac = audioCtx();
+  if (ac.state !== 'running') ac.resume().catch(() => {});
+  if ('speechSynthesis' in window && speechSynthesis.paused) speechSynthesis.resume();
+}
+
+// While the tab is hidden (e.g. reading Cambridge Dictionary in another tab)
+// browsers may suspend the audio context, mark it "interrupted" (Safari), or
+// leave it "running" but silent. Drop it and start a fresh one on the next
+// click. Decoded sounds are plain AudioBuffers and work with the new one.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'hidden' || !ctx) return;
+  current = null;
+  const old = ctx;
+  ctx = null;
+  old.close().catch(() => {});
+});
 
 /* ---------------- volume-normalised playback ---------------- */
 
 let current = null;
 
-function playBuffer(buffer) {
+// Resolves once the sound has started; rejects if the browser will not play.
+async function playBuffer(buffer) {
   const ac = audioCtx();
-  if (ac.state === 'suspended') ac.resume();
-  current?.stop();
+  if (ac.state !== 'running') {
+    await Promise.race([ac.resume().catch(() => {}), wait(1500)]);
+    if (ac.state !== 'running') throw new Error(`audio is ${ac.state}`);
+  }
+  try { current?.stop(); } catch { /* already finished */ }
   // find the peak across all channels and bring it up to ~95% of full scale
   let peak = 0;
   for (let c = 0; c < buffer.numberOfChannels; c++) {
@@ -38,7 +69,6 @@ function playBuffer(buffer) {
   src.connect(gain).connect(ac.destination);
   src.start();
   current = src;
-  return new Promise((resolve) => { src.onended = resolve; });
 }
 
 function floatToBuffer(samples, rate) {
@@ -56,6 +86,19 @@ const generated = new Map(); // "voice|speed|text" -> Promise<AudioBuffer>
 const listeners = new Set();
 export const neural = { state: 'idle', loaded: 0, total: 0, error: '' }; // idle | loading | ready | error
 
+// Once the model is loaded a word takes a second or two. Silence for longer
+// than this while words are waiting means the engine died (phones kill
+// background workers without telling the page): start a new one instead of
+// waiting forever. Applies to every waiting word, including ones asked for
+// while the model was still downloading.
+const SPEAK_TIMEOUT_MS = 12000;
+let watchdog = 0;
+function armWatchdog() {
+  clearTimeout(watchdog);
+  watchdog = 0;
+  if (pending.size && neural.state === 'ready') watchdog = setTimeout(() => restartWorker('no answer'), SPEAK_TIMEOUT_MS);
+}
+
 function emit() { listeners.forEach((fn) => fn({ ...neural })); }
 export function onNeuralStatus(fn) { listeners.add(fn); fn({ ...neural }); return () => listeners.delete(fn); }
 
@@ -65,23 +108,52 @@ function getWorker() {
   worker.onmessage = ({ data }) => {
     if (data.type === 'progress') { Object.assign(neural, { state: 'loading', loaded: data.loaded, total: data.total }); emit(); }
     else if (data.type === 'ready') { Object.assign(neural, { state: 'ready', error: '' }); emit(); }
+    else if (data.type === 'pong') { clearTimeout(pingTimer); pingTimer = 0; }
     else if (data.type === 'load-error') { Object.assign(neural, { state: 'error', error: data.error }); emit(); }
     else if (data.type === 'audio' || data.type === 'error') {
       const p = pending.get(data.id);
       pending.delete(data.id);
-      if (!p) return;
-      if (data.type === 'audio') p.resolve(floatToBuffer(data.audio, data.rate));
-      else p.reject(new Error(data.error));
+      if (p && data.type === 'audio') p.resolve(floatToBuffer(data.audio, data.rate));
+      else if (p) p.reject(new Error(data.error));
     }
+    armWatchdog(); // it answered: the next waiting word gets a fresh time limit
   };
   worker.onerror = (e) => {
     Object.assign(neural, { state: 'error', error: e.message || 'voice engine failed to start' });
     emit();
     pending.forEach((p) => p.reject(new Error(neural.error)));
     pending.clear();
+    armWatchdog();
     worker = null;
   };
   return worker;
+}
+
+// Back on the tab: check the engine is still alive before the next click
+// needs it, so a dead one is replaced without making the reader wait.
+let pingTimer = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !worker || neural.state !== 'ready') return;
+  armWatchdog(); // time spent frozen in the background does not count
+  if (pingTimer) return;
+  // a busy engine answers after its current word, so allow for that
+  pingTimer = setTimeout(() => { pingTimer = 0; restartWorker('no answer after returning to the tab'); }, pending.size ? SPEAK_TIMEOUT_MS : 5000);
+  worker.postMessage({ type: 'ping' });
+});
+
+function restartWorker(reason) {
+  clearTimeout(pingTimer);
+  pingTimer = 0;
+  clearTimeout(watchdog);
+  watchdog = 0;
+  console.warn(`pronounce: restarting the voice engine (${reason})`);
+  worker?.terminate();
+  worker = null;
+  pending.forEach((p) => p.reject(Object.assign(new Error(reason), { restarted: true })));
+  pending.clear();
+  generated.clear();
+  Object.assign(neural, { state: 'idle', error: '' });
+  warmUp(); // the model comes from the browser cache, so this is quick
 }
 
 /** Start downloading / loading the neural voice in the background. */
@@ -101,6 +173,7 @@ export function neuralBuffer(text, lang, speed) {
     const id = nextId++;
     const p = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
     getWorker().postMessage({ type: 'speak', id, text, voice, speed });
+    if (!watchdog) armWatchdog();
     p.catch(() => generated.delete(key));
     generated.set(key, p);
   }
@@ -151,8 +224,10 @@ function speakSystem(text, lang, speed) {
   const v = bestSystemVoice(lang);
   if (v) u.voice = v;
   return new Promise((resolve, reject) => {
-    u.onstart = () => resolve();
-    u.onerror = (e) => reject(new Error(e.error));
+    // Chrome's speech can stall after a tab switch and never start
+    const timer = setTimeout(() => { speechSynthesis.cancel(); reject(new Error('speech did not start')); }, 4000);
+    u.onstart = () => { clearTimeout(timer); resolve(); };
+    u.onerror = (e) => { clearTimeout(timer); reject(new Error(e.error)); };
     speechSynthesis.speak(u);
   });
 }
@@ -178,11 +253,19 @@ async function slowed(buf) {
 export async function pronounce(word, lang, { recordingUrl = '', slow = false } = {}) {
   const speed = slow ? 0.7 : 1;
   const sources = {
-    natural: async () => { playBuffer(await neuralBuffer(word, lang, speed)); },
+    natural: async () => {
+      let buf;
+      try { buf = await neuralBuffer(word, lang, speed); } catch (err) {
+        if (!err.restarted) throw err;
+        // the engine was dead and has just been restarted: give the new one a chance
+        buf = await Promise.race([neuralBuffer(word, lang, speed), wait(30000).then(() => { throw err; })]);
+      }
+      await playBuffer(buf);
+    },
     recording: async () => {
       if (!recordingUrl) throw new Error('no recording');
       const buf = await recordingBuffer(recordingUrl);
-      playBuffer(slow ? await slowed(buf) : buf);
+      await playBuffer(slow ? await slowed(buf) : buf);
     },
     system: () => speakSystem(word, lang, speed),
   };
