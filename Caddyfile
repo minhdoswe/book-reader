@@ -1,0 +1,7 @@
+# DOMAIN comes from docker-compose.yml:
+#   a domain name (books.example.com) → Caddy gets an HTTPS certificate automatically
+#   :80 (the default)                  → plain HTTP on port 80
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:3000
+}

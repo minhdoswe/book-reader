@@ -1,0 +1,57 @@
+# Production:   docker compose up -d --build
+# Development:  docker compose up -d db      (just the database, for npm run dev)
+#
+# Reads APP_PASSWORD, POSTGRES_PASSWORD and DOMAIN from .env next to this file.
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: bookreader
+      POSTGRES_USER: bookreader
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5433:5432" # reachable from this machine only (for npm run dev / backups)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bookreader -d bookreader"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://bookreader:${POSTGRES_PASSWORD}@db:5432/bookreader
+      APP_PASSWORD: ${APP_PASSWORD:?set APP_PASSWORD in .env}
+      TRUST_PROXY: "1" # Caddy is in front
+    volumes:
+      - books:/data # the PDF files
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      # a domain name (books.example.com) gets automatic HTTPS; empty = plain HTTP on port 80
+      DOMAIN: ${DOMAIN:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  books:
+  caddy_data:
+  caddy_config:
