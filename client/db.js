@@ -75,7 +75,7 @@ export const db = {
     if (store === 'files') {
       return write(api(`books/${enc(v.id)}/file`, { method: 'PUT', headers: { 'Content-Type': 'application/pdf' }, body: v.blob }));
     }
-    if (store === 'textcache') return write(sendJson(`books/${enc(v.id)}/text`, 'PUT', { v: v.v, pages: v.pages }));
+    if (store === 'textcache') return write(sendJson(`books/${enc(v.id)}/text`, 'PUT', { v: v.v, pages: v.pages, outline: v.outline }));
     if (store === 'highlights') return write(sendJson(`highlights/${enc(v.id)}`, 'PUT', v));
     throw new Error(`unknown store ${store}`);
   },

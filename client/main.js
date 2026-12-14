@@ -212,6 +212,7 @@ async function openBook(id) {
   goToPage(startPage, { offset: startOffset });
   startExtraction(token);
   R.outlineReady = loadOutline(token);
+  peekAiToc(token);
   const reapply = async () => {
     await document.fonts.ready; // the book font changes line heights once it has loaded
     if (token !== R.token || !R.restoring) return;
@@ -241,7 +242,7 @@ function closeReader() {
   R.figResize = null;
   R.pdf?.close();
   Object.assign(R, {
-    book: null, pdf: null, pages: [], ready: [], highlights: new Map(), byPara: new Map(), edges: new Map(), outline: null, printedToc: null, aiToc: null, aiState: null, aiAsked: false, textSaved: null,
+    book: null, pdf: null, pages: [], ready: [], highlights: new Map(), byPara: new Map(), edges: new Map(), outline: null, printedToc: null, aiToc: null, aiState: null, aiAsked: false, textSaved: null, outlinePlaced: false,
     textSecs: [], origSecs: [], rendered: new Set(), origBase: null, restoring: false,
   });
   textView.innerHTML = '';
@@ -525,7 +526,13 @@ async function startExtraction(token) {
     if (done % 25 === 0) refreshContents(); // chapters found so far
   }
   setStatus('');
-  if (!failed) R.textSaved = db.put('textcache', { id: R.book.id, v: EXTRACT_VERSION, pages: R.pages.slice(1) });
+  if (!failed) {
+    // saving the text also starts DeepSeek on the table of contents (shown the bookmarks)
+    await R.outlineReady;
+    if (token !== R.token) return;
+    const outline = (R.outline || []).map((o) => ({ title: o.title, page: o.page, depth: o.depth }));
+    R.textSaved = db.put('textcache', { id: R.book.id, v: EXTRACT_VERSION, pages: R.pages.slice(1), outline });
+  }
   bookTextReady();
 }
 
@@ -552,10 +559,46 @@ async function loadOutline(token) {
     console.warn('outline', err);
   }
   if (token !== R.token) return;
-  R.outline = items;
+  R.outline = tidyOutline(items);
   refreshContents();
 }
 
+const FRONT_MATTER = /^(title( page)?|half[- ]?title( page)?|copyright( page)?|epigraph|dedication|cover( page)?|frontispiece|also by\b.*|(table of )?contents|praise for\b.*|newsletter|about the publisher)$/i;
+const NUMBERED = /^(\d{1,3}|chapter\s+[\divxlc]+|[ivxlc]{1,6})[\s.:)\-–—]/i;
+
+/* Bookmarks as many books have them: one flat list, a part's title split in two entries,
+   the title page and copyright listed. Tidied: those pages dropped, the two entries made
+   one ("The 1st Law: Make It Obvious"), and numbered chapters placed under their part. */
+function tidyOutline(items) {
+  const out = [];
+  for (const it of items) {
+    if (FRONT_MATTER.test(it.title)) continue;
+    const prev = out.at(-1);
+    if (prev && prev.page === it.page && prev.depth === it.depth && prev.top != null && it.top != null
+      && Math.abs(prev.top - it.top) < 2 && !NUMBERED.test(it.title) && !NUMBERED.test(prev.title) && !/[:?.!]$|: /.test(prev.title)) {
+      prev.title = `${prev.title}: ${it.title}`;
+      continue;
+    }
+    out.push({ ...it });
+  }
+  const top = out.filter((it) => it.depth === 0);
+  if (top.filter((it) => NUMBERED.test(it.title)).length >= 3 && top.some((it) => !NUMBERED.test(it.title))) {
+    let inPart = false;
+    let shift = 0;
+    out.forEach((it, i) => {
+      if (it.depth > 0) { it.depth = Math.min(3, it.depth + shift); return; }
+      if (NUMBERED.test(it.title)) {
+        it.depth = shift = inPart ? 1 : 0;
+      } else {
+        // a part: an unnumbered entry with numbered chapters right after it
+        const next = out.slice(i + 1).find((x) => x.depth === 0);
+        inPart = !!next && NUMBERED.test(next.title);
+        shift = 0;
+      }
+    });
+  }
+  return out;
+}
 /** A block's words without its note numbers (superscripts). */
 function plainText(b) {
   let t = b.text;
@@ -744,11 +787,31 @@ function linkContentsPages() {
 function bookTextReady() {
   linkContentsPages();
   refreshContents();
-  if (!R.aiAsked) {
-    R.aiAsked = true;
-    loadAiToc(R.token);
-  }
+  const token = R.token;
+  R.outlineReady?.then(() => {
+    if (token !== R.token || R.outlinePlaced) return;
+    R.outlinePlaced = true;
+    // bookmarks pointing at the wrong page are moved to their heading
+    if (R.outline?.length) R.outline = placeEntries(R.outline);
+    refreshContents();
+    if (!R.aiAsked) {
+      R.aiAsked = true;
+      loadAiToc(token);
+    }
+  });
 }
+
+/** Opening a book: whether DeepSeek is on, and its contents if already built. */
+async function peekAiToc(token) {
+  try {
+    const st = await toc.get(R.book.id);
+    if (token !== R.token || R.aiState) return;
+    R.aiState = st;
+    if (st.status === 'ready' && st.items?.length) R.aiToc = placeEntries(st.items.map(fromAi));
+    refreshContents();
+  } catch { /* shown when the text is ready */ }
+}
+const fromAi = (it) => ({ title: it.title, depth: it.level, page: it.page, top: null });
 
 /* DeepSeek's table of contents: built on the server once per book (the first time its
    text is ready, so right after an upload), then kept. */
@@ -759,8 +822,11 @@ async function loadAiToc(token, { force = false } = {}) {
     await R.outlineReady; // and is shown the PDF's bookmarks
     let st = force ? { status: 'none' } : await toc.get(id);
     if (token !== R.token) return;
-    if (st.status === 'none' || st.status === 'failed') {
-      const outline = (R.outline || []).map((o) => ({ title: o.title, page: o.page, depth: o.depth }));
+    const outline = (R.outline || []).map((o) => ({ title: o.title, page: o.page, depth: o.depth }));
+    if (st.status === 'none' || st.status === 'failed') st = await toc.start(id, { outline, force });
+    // the text is still on its way to the server: ask again in a moment
+    for (let i = 0; st.status === 'notext' && i < 20 && token === R.token; i++) {
+      await new Promise((r) => setTimeout(r, 3000));
       st = await toc.start(id, { outline, force });
     }
     const t0 = Date.now();
@@ -772,7 +838,7 @@ async function loadAiToc(token, { force = false } = {}) {
     }
     if (token !== R.token) return;
     R.aiState = st;
-    if (st.status === 'ready' && st.items?.length) R.aiToc = placeAiToc(st.items);
+    if (st.status === 'ready' && st.items?.length) R.aiToc = placeEntries(st.items.map(fromAi));
     refreshContents();
   } catch (err) {
     console.warn('contents', err?.message);
@@ -780,13 +846,14 @@ async function loadAiToc(token, { force = false } = {}) {
   }
 }
 
-/** Each entry goes to its heading: found on the page DeepSeek named (or next to it). */
-function placeAiToc(items) {
+/* Each entry goes to its heading: on the page it names (or next to it). An entry whose
+   page doesn't have it at all (a wrong bookmark) goes to the first such heading after. */
+function placeEntries(items) {
   const key = (t) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
   const headingLike = (b) => b.type === 'h' || (b.s || []).some(([s, e, st]) => /b/.test(st) && e - s >= b.text.trim().length * 0.9);
-  return items.map((it) => {
-    const wants = [...new Set([it.title, it.title.replace(CHAPTER_WORD, ''), it.title.replace(/^[^:]{1,30}:\s*/, '')].map(key))]
-      .filter((w) => w.length >= 3);
+  const placed = items.map((it, i) => {
+    const wants = [...new Set([it.title, it.title.replace(CHAPTER_WORD, ''), it.title.replace(/^\d{1,3}[\s.:)\-–—]+/, ''),
+      it.title.replace(/^[^:]{1,30}:\s*/, ''), it.title.replace(/:.*$/, '')].map(key))].filter((w) => w.length >= 3);
     const fits = (b) => {
       const k = key(plainText(b));
       return k.length >= 3 && wants.some((w) => k === w
@@ -794,20 +861,31 @@ function placeAiToc(items) {
         || (w.startsWith(k) && k.length >= Math.min(8, w.length))
         || (w.includes(k) && k.length >= 8));
     };
+    const blocksOf = (p) => (R.pages[p] || []).filter((b) => b.text && b.type !== 'img' && !b.fig && b.text.length < 400);
     for (const p of [it.page, it.page + 1, it.page - 1, it.page + 2]) {
-      const blocks = (R.pages[p] || []).filter((b) => b.text && b.type !== 'img' && !b.fig && b.text.length < 400);
+      const blocks = blocksOf(p);
       const b = blocks.find((x) => headingLike(x) && fits(x)) || blocks.find(fits);
-      if (b) return { title: it.title, depth: it.level, page: p, top: b.box[1] };
+      // a bookmark's own height is kept when it is right
+      if (b) return { ...it, page: p, top: p === it.page && it.top != null ? it.top : b.box[1] };
     }
-    return { title: it.title, depth: it.level, page: it.page, top: null };
+    const end = Math.min(N(), Math.max(it.page + 30, items[i + 1]?.page ?? 0));
+    for (let p = it.page + 3; p <= end; p++) {
+      const b = blocksOf(p).find((x) => headingLike(x) && fits(x));
+      if (b) return { ...it, page: p, top: b.box[1] };
+    }
+    return it;
   });
+  // in page order (stable: entries on the same page keep their order)
+  return placed.map((e, i) => [e, i]).sort((a, b) => a[0].page - b[0].page || a[1] - b[1]).map(([e]) => e);
 }
 
 /** One line above the list: where the chapters come from, and DeepSeek's progress. */
 function showTocSource() {
   const el = $('#toc-source');
   const st = R.aiState?.status;
-  const html = st === 'working' ? '<span class="spinner"></span> DeepSeek is writing the table of contents…'
+  const preparing = R.pages.filter(Boolean).length < N();
+  const html = st === 'none' && preparing ? 'DeepSeek will write the table of contents once the book\'s text is ready.'
+    : st === 'working' ? '<span class="spinner"></span> DeepSeek is writing the table of contents…'
     : st === 'ready' && R.aiToc && R.aiState.error ? `Table of contents by DeepSeek. Rebuilding failed (${esc(R.aiState.error)}) · <button type="button" data-toc="rebuild">Try again</button>`
       : st === 'ready' && R.aiToc ? 'Table of contents by DeepSeek · <button type="button" data-toc="rebuild">Rebuild</button>'
       : st === 'ready' ? 'DeepSeek found no chapters in this book · <button type="button" data-toc="rebuild">Try again</button>'

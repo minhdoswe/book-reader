@@ -46,5 +46,8 @@ server.on('request', async (req, res) => {
 
 server.listen(config.port, config.host, () => {
   console.log(`> Book Reader ready on http://localhost:${config.port} (${dev ? 'development' : 'production'})`);
+  console.log(config.deepseekKey
+    ? `> DeepSeek table of contents: on (model ${config.deepseekModel})`
+    : '> DeepSeek table of contents: off (DEEPSEEK_API_KEY is not set)');
   if (config.trustProxy) console.log(`> Trusting ${config.trustProxy} reverse prox${config.trustProxy > 1 ? 'ies' : 'y'} for client IPs`);
 });
