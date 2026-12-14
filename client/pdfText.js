@@ -24,7 +24,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.mjs';
 export { pdfjsLib };
 
-export const EXTRACT_VERSION = 5; // bump to invalidate cached extractions
+export const EXTRACT_VERSION = 6; // bump to invalidate cached extractions
 
 /* ---------------------------------------------------------------------
    Opening a PDF from the server in parts (HTTP Range requests), so the
@@ -197,7 +197,10 @@ function itemsToLines(items, styleOf) {
     let sup = false;
     if (cur) {
       const smaller = size < cur.size * 0.85 && str.trim();
-      if (smaller && y - cur.y > -size * 0.3 && y - cur.y < cur.size * 0.75) {
+      // a big first letter (drop cap) drawn just before the lines beside it: those lines sit
+      // higher than its baseline, but they are not superscript (see joinDropCaps)
+      const afterDropCap = smaller && isDropCap(cur.text.trim()) && cur.size >= size * 1.8;
+      if (smaller && !afterDropCap && y - cur.y > -size * 0.3 && y - cur.y < cur.size * 0.75) {
         sup = y - cur.y > cur.size * 0.2; // a footnote mark or exponent, part of this line
       } else if (Math.abs(y - cur.y) > size * 0.5) {
         // the line so far was only small text (it began with a footnote mark): adopt this baseline
@@ -229,21 +232,28 @@ function itemsToLines(items, styleOf) {
   return lines;
 }
 
-/** A big first letter beside the paragraph (a drop cap) goes back onto the start of its word. */
+const isDropCap = (text) => /^[\p{L}\p{N}“"‘']{1,2}$/u.test(text);
+
+/* A big first letter beside the paragraph (a drop cap) goes back onto the start of its
+   word as an ordinary letter, in the style of the letter after it. The lines that run
+   beside it start at the paragraph's left edge again, so the paragraph reads as one
+   (not as an indented block between two others). */
 function joinDropCaps(lines, bodySize) {
   for (const dc of [...lines]) {
-    if (!/^[\p{L}\p{N}“"‘']{1,2}$/u.test(dc.text) || dc.size < bodySize * 1.8) continue;
-    let target = null;
-    for (const l of lines) {
-      if (l === dc || l.size > dc.size * 0.6) continue;
-      if (l.x < dc.xEnd - bodySize * 0.5 || l.x > dc.xEnd + bodySize * 3) continue;
-      if (l.y > dc.y + dc.size || l.y < dc.y - bodySize * 1.5) continue;
-      if (!target || l.y > target.y) target = l;
-    }
-    if (!target || !/^\p{L}/u.test(target.text)) continue;
+    if (!isDropCap(dc.text) || dc.size < bodySize * 1.8) continue;
+    const beside = lines.filter((l) => l !== dc && l.size <= dc.size * 0.6
+      && l.x >= dc.xEnd - bodySize * 0.5 && l.x <= dc.xEnd + bodySize * 3
+      && l.y <= dc.y + dc.size && l.y >= dc.y - bodySize * 1.5);
+    if (!beside.length) continue;
+    const target = beside.reduce((a, b) => (b.y > a.y ? b : a)); // the top line
+    if (!/^\p{L}/u.test(target.text)) continue;
     target.text = dc.text + target.text;
-    target.st = dc.st + target.st;
-    target.x = dc.x;
+    target.st = (target.st[0] || '0').repeat(dc.text.length) + target.st;
+    for (const l of beside) {
+      l.x = dc.x;
+      // a slightly smaller or bigger first line (small caps) stays part of the paragraph
+      if (Math.abs(l.size - bodySize) < bodySize * 0.3) l.size = bodySize;
+    }
     lines.splice(lines.indexOf(dc), 1);
   }
 }
