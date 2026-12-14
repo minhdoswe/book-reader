@@ -734,6 +734,7 @@ a.pdf-link:hover { color: var(--accent); }
   gap: 4px;
 }
 .toc-source[hidden] { display: none; }
+.toc-source code { font-size: 11px; }
 .toc-source button {
   font: inherit;
   color: var(--accent);

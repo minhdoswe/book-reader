@@ -776,7 +776,7 @@ async function loadAiToc(token, { force = false } = {}) {
     refreshContents();
   } catch (err) {
     console.warn('contents', err?.message);
-    if (token === R.token) { R.aiState = { status: 'failed', error: 'could not reach the server' }; refreshContents(); }
+    if (token === R.token) { R.aiState = { status: 'failed', error: err?.message || 'could not reach the server' }; refreshContents(); }
   }
 }
 
@@ -812,7 +812,8 @@ function showTocSource() {
       : st === 'ready' && R.aiToc ? 'Table of contents by DeepSeek · <button type="button" data-toc="rebuild">Rebuild</button>'
       : st === 'ready' ? 'DeepSeek found no chapters in this book · <button type="button" data-toc="rebuild">Try again</button>'
         : st === 'failed' ? `DeepSeek could not build the contents${R.aiState.error ? ` (${esc(R.aiState.error)})` : ''} · <button type="button" data-toc="rebuild">Try again</button>`
-          : '';
+          : st === 'disabled' ? 'DeepSeek is off: add <code>DEEPSEEK_API_KEY=…</code> to <code>.env</code> and restart the app.'
+            : '';
   el.hidden = !html;
   if (el.innerHTML !== html) el.innerHTML = html;
 }
