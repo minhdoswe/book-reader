@@ -1,5 +1,5 @@
 // (CSS is loaded by app/layout.js)
-import { db, toc, hashFile, setSaveErrorHandler, logout } from './db.js';
+import { db, toc, hashFile, fileUrl, setSaveErrorHandler, logout } from './db.js';
 import { migrateLocalBooks } from './migrate.js';
 import { loadPdf, extractPage, resolveDest, EXTRACT_VERSION, pdfjsLib } from './pdfText.js';
 import { settings, saveSettings, applySettings, setTheme, toggleDark, FONTS } from './settings.js';
@@ -185,11 +185,16 @@ const R = {
   origScale: 1,
   origBase: null,     // page-1 size at scale 1
   origGen: 0,
-  rendered: new Set(),
+  rendered: new Map(), // Original view: page -> its drawing ({ task, cancelled }), drawn or being drawn
+  nearOrig: new Set(), // Original view: pages on or near the screen
   observer: null,
+  nearText: new Set(), // Text view: pages on or near the screen
+  mounted: new Set(),  // Text view: pages whose paragraphs are built (the rest are empty boxes of about their size)
+  estK: 1,             // how real page heights compare with the estimates, learnt as pages are built
+  est: { raw: 0, real: 0 },
 };
 
-const N = () => R.pdf?.numPages || 0;
+const N = () => R.count || 0; // pages in the open book (0: none open)
 
 function deferred() {
   let resolve;
@@ -216,27 +221,46 @@ async function openBook(id) {
 async function loadBook(id) {
   // the saved table of contents is asked for at once, alongside the book and its PDF
   const savedToc = toc.get(id).catch(() => null);
-  const [book, file] = await Promise.all([db.get('books', id), db.get('files', id)]);
-  if (!book || !file) { toast('Book not found'); return; }
+  // the saved text is asked for at once too; it is what Text mode shows
+  const savedText = db.get('textcache', id).catch(() => null);
+  const book = await db.get('books', id);
+  if (!book || book.hasFile === false) { toast('Book not found'); return; }
   closeReader();
   const token = ++R.token;
-  let pdf;
-  try {
-    pdf = await loadPdf(new Uint8Array(await file.blob.arrayBuffer()));
-  } catch (err) {
+
+  // The PDF is opened from the server in parts, not downloaded whole first (see loadPdf).
+  // When the book's text is saved, Text mode needs nothing from the PDF but its pictures:
+  // the text is shown as soon as it arrives and the PDF opens alongside. Only the parts
+  // of the pages shown are then ever fetched; otherwise the rest of the file follows in
+  // the background, for reading every page's text.
+  const textIsSaved = book.textVersion === EXTRACT_VERSION && book.pageCount > 0;
+  const pdfOpening = loadPdf(null, {
+    url: fileUrl(id),
+    onDemand: textIsSaved,
+    onNetworkError: () => { if (token === R.token) toast('Part of the book could not be downloaded. Check your connection and open the book again.', 6000); },
+  });
+  pdfOpening.catch((err) => {
     console.error(err);
-    toast('Could not open this PDF');
-    return;
+    if (token === R.token) toast(err?.name === 'PasswordException' ? 'This PDF is password-protected' : 'Could not open this PDF');
+  });
+  R.pdfReady = pdfOpening.then((pdf) => {
+    if (token !== R.token) { pdf.close(); throw new Error('closed'); }
+    return pdf;
+  });
+  R.pdfReady.catch(() => {});
+  let count = textIsSaved ? book.pageCount : 0;
+  if (!count) {
+    // the page count comes from the PDF itself
+    try { count = (await R.pdfReady).numPages; } catch { return; }
   }
-  if (token !== R.token) { pdf.close(); return; }
 
   R.book = book;
-  R.pdf = pdf;
+  R.count = count;
   book.lastOpenedAt = Date.now();
   db.put('books', book);
   // the saved spot: the page at the top of the screen and how far down it was
   R.restore = {
-    page: clamp(book.lastAnchorPage || book.lastPage || 1, 1, pdf.numPages),
+    page: clamp(book.lastAnchorPage || book.lastPage || 1, 1, count),
     offset: book.lastOffset || 0,
   };
   R.current = R.restore.page;
@@ -245,25 +269,20 @@ async function loadBook(id) {
   $('#reader').hidden = false;
   $('#book-title').textContent = book.name;
   document.title = `${book.name} · Book Reader`;
-  $('#page-count').textContent = pdf.numPages;
-  $('#page-input').max = pdf.numPages;
+  $('#page-count').textContent = count;
+  $('#page-input').max = count;
 
   for (const h of await db.byBook(id)) indexHighlight(h);
+  if (token !== R.token) return;
 
-  R.ready = Array.from({ length: pdf.numPages + 1 }, deferred);
+  R.ready = Array.from({ length: count + 1 }, deferred);
   buildTextSkeleton();
-  await buildOriginalSkeleton();
 
   // Resume exactly where the reader left off: page + position inside the page.
   // The page's real height is only known once it has loaded, so the position is
   // applied again at that point unless the user has started moving around.
   R.restoring = true;
   const { page: startPage, offset: startOffset } = R.restore;
-  setMode(settings.mode);
-  goToPage(startPage, { offset: startOffset });
-  startExtraction(token);
-  R.outlineReady = loadOutline(token);
-  peekAiToc(token, savedToc);
   const reapply = async () => {
     await document.fonts.ready; // the book font changes line heights once it has loaded
     if (token !== R.token || !R.restoring) return;
@@ -273,9 +292,26 @@ async function loadBook(id) {
       R.restoring = false;
     });
   };
-  if (settings.mode === 'original') renderOriginalPage(startPage).then(reapply);
-  else R.ready[startPage].promise.then(reapply);
-  setTimeout(() => { if (token === R.token) R.restoring = false; }, 6000);
+  const openedInOriginal = settings.mode === 'original';
+  setMode(settings.mode);
+  goToPage(startPage, { offset: startOffset });
+  if (!openedInOriginal) R.ready[startPage].promise.then(reapply);
+
+  // what needs the PDF itself: the Original view, pictures, bookmarks
+  R.outlineReady = R.pdfReady.then((pdf) => loadOutline(token, pdf), () => {});
+  R.pdfReady.then(async (pdf) => {
+    R.pdf = pdf;
+    await buildOriginalSkeleton(token);
+    if (token !== R.token || settings.mode !== 'original') return;
+    // in the Original view now: go to the reading spot, which can be drawn only now
+    const a = R.restoring ? R.restore : { page: R.current, offset: 0 };
+    goToPage(a.page, { offset: a.offset });
+    if (openedInOriginal && R.restoring) renderOriginalPage(startPage).then(reapply);
+  }, () => {});
+
+  startExtraction(token, savedText);
+  peekAiToc(token, savedToc);
+  setTimeout(() => { if (token === R.token) R.restoring = false; }, openedInOriginal ? 15000 : 6000);
   if ((book.lastPage || 1) > 1 || startOffset > 0) toast(`Resumed at page ${book.lastPage || startPage}`);
 }
 
@@ -287,14 +323,17 @@ function closeReader() {
   R.token++;
   R.observer?.disconnect();
   R.observer = null;
+  R.textObserver?.disconnect();
+  R.textObserver = null;
   R.figObserver?.disconnect();
   R.figObserver = null;
   R.figResize?.disconnect();
   R.figResize = null;
   R.pdf?.close();
   Object.assign(R, {
-    book: null, pdf: null, pages: [], ready: [], highlights: new Map(), byPara: new Map(), edges: new Map(), outline: null, printedToc: null, aiToc: null, aiState: null, aiAsked: false, textSaved: null, outlinePlaced: false,
-    textSecs: [], origSecs: [], rendered: new Set(), origBase: null, restoring: false,
+    book: null, pdf: null, pdfReady: null, count: 0, pages: [], ready: [], highlights: new Map(), byPara: new Map(), edges: new Map(), outline: null, printedToc: null, aiToc: null, aiState: null, aiAsked: false, textSaved: null, outlinePlaced: false,
+    textSecs: [], origSecs: [], rendered: new Map(), nearOrig: new Set(), origBase: null, restoring: false,
+    nearText: new Set(), mounted: new Set(), estK: 1, est: { raw: 0, real: 0 },
   });
   textView.innerHTML = '';
   pageView.innerHTML = '';
@@ -330,6 +369,13 @@ function buildTextSkeleton() {
   R.figResize = new ResizeObserver((entries) => {
     for (const e of entries) if (e.target.baseWidth) e.target.style.setProperty('--k', e.target.clientWidth / e.target.baseWidth);
   });
+  // a page's paragraphs are built only when it comes near the screen
+  R.textObserver = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      const n = +e.target.dataset.page;
+      if (e.isIntersecting) { R.nearText.add(n); mountTextPage(n); } else R.nearText.delete(n);
+    }
+  }, { root: vp, rootMargin: '1500px 0px' });
   const frag = document.createDocumentFragment();
   R.textSecs = [null];
   for (let n = 1; n <= N(); n++) {
@@ -339,8 +385,92 @@ function buildTextSkeleton() {
     sec.innerHTML = `<div class="page-marker"><span>${n}</span></div><div class="page-body"><div class="loading-lines"><i></i><i></i><i></i><i></i></div></div>`;
     frag.append(sec);
     R.textSecs.push(sec);
+    R.textObserver.observe(sec);
   }
   textView.append(frag);
+}
+
+/* ---- Pages away from the screen: an empty box of about the page's height ----
+   Building every paragraph of a long book at once makes opening it stall, so a page
+   is built when it comes near the screen (see mountTextPage). Until then it is an
+   empty box whose height is estimated from its text, and the estimate is corrected
+   by how tall the pages built so far really are. */
+
+/** The text column's width and the reading font's size and line height, in px (null when hidden). */
+function textMetrics() {
+  const cs = getComputedStyle(textView);
+  const w = textView.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+  if (!(w > 0)) return null;
+  const fs = parseFloat(cs.fontSize) || 18;
+  return { w, fs, lh: parseFloat(cs.lineHeight) || fs * 1.6 };
+}
+
+/** A page's height from its text (px), before correction. */
+function estimateBody(blocks, m) {
+  if (!blocks.length) return 3 * m.fs;
+  const perLine = Math.max(8, m.w / (m.fs * 0.5)); // letters per line
+  let h = 0;
+  for (const b of blocks) {
+    if (b.type === 'img') {
+      const [x0, y0, x1, y1] = b.box;
+      const w = Math.min(m.w, ((x1 - x0) / 10) * m.fs); // as makeFigure sizes it
+      h += (x1 > x0 ? (w * (y1 - y0)) / (x1 - x0) : 0) + 2.2 * m.fs;
+      continue;
+    }
+    if (b.fig || (b.edge && isRunning(edgeKey(b.text)))) continue; // not shown
+    const lines = b.text.split('\n').reduce((sum, l) => sum + Math.max(1, Math.ceil(l.length / perLine)), 0);
+    h += b.type === 'h' ? (lines * 1.3 + 2) * 1.28 * m.fs : lines * m.lh + 0.85 * m.fs;
+  }
+  return h;
+}
+
+function placeEstimate(n, m) {
+  const sec = R.textSecs[n];
+  const body = sec.querySelector('.page-body');
+  sec.classList.add('est');
+  body.replaceChildren();
+  body.style.height = `${Math.max(24, Math.round(m ? estimateBody(R.pages[n], m) * R.estK : 600))}px`;
+}
+
+/** Size the empty boxes again (the font, its size or the column width changed). */
+function refreshEstimates() {
+  const m = textMetrics();
+  if (!m) return;
+  for (let n = 1; n < R.textSecs.length; n++) if (R.pages[n] && !R.mounted.has(n)) placeEstimate(n, m);
+}
+
+/* A page above the screen that changes height would push the text being read up or
+   down: move the scroll position by the same amount. */
+function keepSteady(sec, change) {
+  const visibleText = settings.mode === 'text' && settings.layout === 'scroll';
+  const before = sec.offsetHeight;
+  const wasAbove = visibleText && sec.offsetTop + before <= vp.scrollTop + 1;
+  change();
+  if (wasAbove) vp.scrollTop += sec.offsetHeight - before;
+}
+
+/** Build a page's paragraphs and pictures (once its text is known and it is near the screen). */
+function mountTextPage(n) {
+  const blocks = R.pages[n];
+  const sec = R.textSecs[n];
+  if (!blocks || !sec || R.mounted.has(n)) return;
+  R.mounted.add(n);
+  const m = sec.offsetParent ? textMetrics() : null;
+  const body = sec.querySelector('.page-body');
+  keepSteady(sec, () => {
+    sec.classList.remove('est');
+    body.style.height = '';
+    if (blocks.length) body.replaceChildren(...pageElements(n, blocks));
+    else body.innerHTML = '<div class="blank-page">Blank page</div>';
+    sec.classList.add('loaded');
+  });
+  // learn how far off the estimates are (pictures take their size when drawn, so pages with them are left out)
+  if (m && blocks.length && !blocks.some((b) => b.type === 'img')) {
+    R.est.raw += estimateBody(blocks, m);
+    R.est.real += body.offsetHeight;
+    if (R.est.raw > 0) R.estK = clamp(R.est.real / R.est.raw, 0.4, 2.5);
+  }
+  R.ready[n]?.resolve();
 }
 
 function makeBlock(n, j, b) {
@@ -456,7 +586,8 @@ async function renderFigure(fig) {
   const token = R.token;
   const n = +fig.dataset.page;
   try {
-    const page = await R.pdf.getPage(n);
+    const pdf = R.pdf || (await R.pdfReady);
+    const page = await pdf.getPage(n);
     if (token !== R.token) return;
     const box = fig.box;
     const viewport = page.getViewport({ scale: (fig.clientWidth || 300) / (box[2] - box[0]) });
@@ -524,38 +655,47 @@ function pageElements(n, blocks) {
   return [...text.flatMap(([b, j], i) => [...before[i], makeBlock(n, j, b)]), ...after];
 }
 
+/** A page's text has been read: build it if it is near the screen, else size its box. */
 function fillPage(n, blocks) {
   reanchorHighlights(n, blocks);
   countEdges(n, blocks);
   R.pages[n] = blocks;
   const sec = R.textSecs[n];
   if (!sec) return;
-  const visibleText = settings.mode === 'text' && settings.layout === 'scroll';
-  const before = sec.offsetHeight;
-  const wasAbove = visibleText && sec.offsetTop + before <= vp.scrollTop + 1;
-
-  const body = sec.querySelector('.page-body');
-  body.innerHTML = '';
-  if (blocks.length) {
-    body.append(...pageElements(n, blocks));
-  } else {
-    body.innerHTML = '<div class="blank-page">Blank page</div>';
-  }
-  sec.classList.add('loaded');
-  // keep the reader's position steady when a page above the viewport grows/shrinks
-  if (wasAbove) vp.scrollTop += sec.offsetHeight - before;
-  R.ready[n]?.resolve();
+  if (R.nearText.has(n)) mountTextPage(n);
+  else keepSteady(sec, () => placeEstimate(n, textMetrics()));
 }
 
-async function startExtraction(token) {
+/** The whole book's saved text at once: every page gets its estimated box in one go
+    (no measuring between pages), then the reading spot is put back. */
+function fillSavedPages(pages) {
+  const a = settings.mode === 'text' && settings.layout === 'scroll' ? readingAnchor() : null;
+  pages.forEach((blocks, i) => {
+    reanchorHighlights(i + 1, blocks);
+    countEdges(i + 1, blocks);
+    R.pages[i + 1] = blocks;
+  });
+  const m = textMetrics();
+  for (let n = 1; n < R.textSecs.length; n++) if (R.pages[n]) placeEstimate(n, m);
+  if (a) {
+    const sec = R.textSecs[a.page];
+    vp.scrollTop = sec.offsetTop + a.offset * sec.offsetHeight - 12;
+  }
+  for (const n of R.nearText) mountTextPage(n);
+}
+
+async function startExtraction(token, savedText) {
   const total = N();
-  const cached = await db.get('textcache', R.book.id);
+  const cached = await savedText;
   if (token !== R.token) return;
   if (cached?.v === EXTRACT_VERSION && cached.pages?.length === total) {
-    cached.pages.forEach((blocks, i) => fillPage(i + 1, blocks));
+    fillSavedPages(cached.pages);
     bookTextReady();
     return;
   }
+  let pdf;
+  try { pdf = await R.pdfReady; } catch { return; } // every page's text is read from the PDF
+  if (token !== R.token) return;
   const order = [...new Set([R.current, R.current + 1, R.current + 2, ...Array.from({ length: total }, (_, i) => i + 1)])]
     .filter((n) => n >= 1 && n <= total);
   let done = 0, failed = false;
@@ -563,12 +703,12 @@ async function startExtraction(token) {
     if (token !== R.token) return;
     let blocks = [];
     try {
-      blocks = await extractPage(R.pdf, n);
+      blocks = await extractPage(pdf, n);
     } catch (err) {
       // show the page as a picture rather than leave a hole; try again next time the book opens
       console.warn('page', n, err);
       failed = true;
-      blocks = await R.pdf.getPage(n).then((p) => [{ type: 'img', box: [...p.view] }], () => []);
+      blocks = await pdf.getPage(n).then((p) => [{ type: 'img', box: [...p.view] }], () => []);
     }
     if (token !== R.token) return;
     fillPage(n, blocks);
@@ -594,8 +734,8 @@ async function startExtraction(token) {
 const linksOf = (b) => (b.auto ? [...(b.ln || []), ...b.auto] : b.ln);
 
 /** The PDF's own bookmarks (outline), if it has them. */
-async function loadOutline(token) {
-  const items = await readOutline(R.pdf);
+async function loadOutline(token, pdf) {
+  const items = await readOutline(pdf);
   if (token !== R.token) return;
   R.outline = items;
   refreshContents();
@@ -686,7 +826,7 @@ const contentsItems = () => (R.aiToc?.length ? R.aiToc
   : R.outline?.length ? R.outline : R.printedToc?.length >= 5 ? R.printedToc : headingItems());
 
 function refreshContents() {
-  if ($('#contents-panel').hidden || !R.pdf) return;
+  if ($('#contents-panel').hidden || !N()) return;
   const items = contentsItems();
   R.tocItems = items;
   const current = currentChapter(items);
@@ -958,7 +1098,7 @@ function showTocSource() {
 }
 
 $('#toc-source').addEventListener('click', (e) => {
-  if (!e.target.closest('[data-toc="build"]') || !R.pdf) return;
+  if (!e.target.closest('[data-toc="build"]') || !N()) return;
   R.aiState = { status: 'working' };
   refreshContents();
   loadAiToc(R.token, { tryNow: true });
@@ -973,8 +1113,9 @@ function computeOrigScale() {
   return Math.min(avail, 1000) / R.origBase.width;
 }
 
-async function buildOriginalSkeleton() {
+async function buildOriginalSkeleton(token) {
   const p1 = await R.pdf.getPage(1);
+  if (token !== R.token) return;
   const vp1 = p1.getViewport({ scale: 1 });
   R.origBase = { width: vp1.width, height: vp1.height };
   R.origScale = computeOrigScale();
@@ -992,19 +1133,53 @@ async function buildOriginalSkeleton() {
   pageView.append(frag);
 
   R.observer = new IntersectionObserver((entries) => {
-    for (const e of entries) if (e.isIntersecting) renderOriginalPage(+e.target.dataset.page);
+    for (const e of entries) {
+      const n = +e.target.dataset.page;
+      if (e.isIntersecting) { R.nearOrig.add(n); renderOriginalPage(n); } else R.nearOrig.delete(n);
+    }
+    releaseOriginalPages();
   }, { root: vp, rootMargin: '1000px 0px' });
   R.origSecs.slice(1).forEach((d) => R.observer.observe(d));
 }
 
+/* Each drawn page holds a full-size picture (several MB on a sharp screen) and its
+   text layer. Only the pages near the screen are kept: once more than this many are
+   drawn, those farthest from the screen are cleared (keeping their size, so nothing
+   moves) and drawn again if the reader comes back to them. */
+const KEEP_ORIGINAL_PAGES = 8;
+
+function releaseOriginalPages() {
+  if (R.rendered.size <= KEEP_ORIGINAL_PAGES) return;
+  const keep = new Set(R.nearOrig);
+  keep.add(R.current);
+  const far = [...R.rendered.keys()].filter((n) => !keep.has(n))
+    .sort((a, b) => Math.abs(b - R.current) - Math.abs(a - R.current));
+  for (const n of far.slice(0, R.rendered.size - KEEP_ORIGINAL_PAGES)) releaseOriginalPage(n);
+}
+
+function releaseOriginalPage(n) {
+  const job = R.rendered.get(n);
+  if (!job) return;
+  job.cancelled = true;
+  job.task?.cancel();
+  R.rendered.delete(n);
+  const div = R.origSecs[n];
+  // a zero-size canvas hands its memory back at once (Safari keeps it otherwise)
+  for (const c of div.querySelectorAll('canvas')) { c.width = 0; c.height = 0; }
+  div.replaceChildren();
+}
+
 async function renderOriginalPage(n) {
   if (R.rendered.has(n) || !R.pdf) return;
-  R.rendered.add(n);
+  const job = { task: null, cancelled: false };
+  R.rendered.set(n, job);
   const gen = R.origGen;
   const token = R.token;
   const div = R.origSecs[n];
+  const stale = () => job.cancelled || gen !== R.origGen || token !== R.token;
   try {
     const page = await R.pdf.getPage(n);
+    if (stale()) return;
     const viewport = page.getViewport({ scale: R.origScale });
     // pages can differ in size from the estimate; keep the view steady if this one is above it
     const before = div.offsetHeight;
@@ -1018,19 +1193,21 @@ async function renderOriginalPage(n) {
     const canvas = document.createElement('canvas');
     canvas.width = Math.floor(viewport.width * dpr);
     canvas.height = Math.floor(viewport.height * dpr);
-    await page.render({
+    job.task = page.render({
       canvasContext: canvas.getContext('2d'),
       viewport,
       transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null,
-    }).promise;
-    if (gen !== R.origGen || token !== R.token) return;
+    });
+    await job.task.promise;
+    if (stale()) { canvas.width = 0; canvas.height = 0; return; }
 
     const tl = document.createElement('div');
     tl.className = 'textLayer';
     div.replaceChildren(canvas, tl);
     await new pdfjsLib.TextLayer({ textContentSource: page.streamTextContent(), container: tl, viewport }).render();
   } catch (err) {
-    if (gen === R.origGen) { console.warn('render page', n, err); R.rendered.delete(n); }
+    if (err?.name === 'RenderingCancelledException' || job.cancelled) return;
+    if (gen === R.origGen) { console.warn('render page', n, err); if (R.rendered.get(n) === job) R.rendered.delete(n); }
   }
 }
 
@@ -1041,6 +1218,7 @@ function rescaleOriginal() {
   const page = R.current;
   R.origScale = scale;
   R.origGen++;
+  for (const job of R.rendered.values()) { job.cancelled = true; job.task?.cancel(); }
   R.rendered.clear();
   for (const d of R.origSecs.slice(1)) {
     const ratio = d.offsetHeight / d.offsetWidth || R.origBase.height / R.origBase.width;
@@ -1056,7 +1234,10 @@ function rescaleOriginal() {
 let resizeTimer;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(rescaleOriginal, 200);
+  resizeTimer = setTimeout(() => {
+    rescaleOriginal();
+    if (settings.mode === 'text' && N()) preservingPosition(refreshEstimates);
+  }, 200);
 });
 
 /* =====================================================================
@@ -1071,15 +1252,18 @@ function setMode(mode) {
   saveSettings();
   textView.hidden = mode !== 'text';
   pageView.hidden = mode !== 'original';
+  if (mode === 'text') refreshEstimates(); // sized while hidden, they were only guesses
   $$('#mode-seg button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
   document.documentElement.dataset.mode = mode;
   hideMenus();
-  if (R.pdf && anchor) requestAnimationFrame(() => goToPage(anchor.page, { offset: anchor.offset }));
+  if (N() && anchor) requestAnimationFrame(() => goToPage(anchor.page, { offset: anchor.offset }));
 }
 
 /** The reading spot: the page at the top of the screen and how far down it the screen is (0–1). */
 function readingAnchor() {
-  if (!R.pdf) return null;
+  if (!N()) return null;
+  // the Original view before the PDF has opened has no pages yet: keep the page
+  if (activeSecs().length <= 1) return { page: R.current, offset: 0 };
   const page = settings.layout === 'paged' ? R.current : pageAt(vp.scrollTop + 12);
   const sec = activeSecs()[page];
   if (!sec || !sec.offsetHeight) return { page, offset: 0 };
@@ -1087,7 +1271,7 @@ function readingAnchor() {
 }
 
 function goToPage(n, { offset = 0 } = {}) {
-  if (!R.pdf) return;
+  if (!N()) return;
   n = clamp(Math.round(n) || 1, 1, N());
   setCurrent(n);
   if (settings.layout === 'paged') {
@@ -1122,7 +1306,7 @@ function saveProgress() {
 }
 function saveProgressNow() {
   clearTimeout(saveTimer);
-  if (!R.book || !R.pdf) return;
+  if (!R.book || !N()) return;
   // while still resuming, keep the saved spot rather than a half-loaded layout's
   const a = R.restoring ? R.restore : readingAnchor();
   R.book.lastPage = R.current;
@@ -1148,7 +1332,7 @@ vp.addEventListener('scroll', () => {
   if (scrollRaf) return;
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0;
-    if (!R.pdf) return;
+    if (!N() || activeSecs().length <= 1) return;
     if (settings.layout === 'scroll') {
       if (R.pin && Math.abs(vp.scrollTop - R.pin.top) > vp.clientHeight * 0.25) R.pin = null;
       const n = R.pin ? R.pin.page : pageAt(vp.scrollTop + vp.clientHeight * 0.3);
@@ -1489,6 +1673,7 @@ function update(key, value) {
     settings[key] = value;
     saveSettings();
     applySettings();
+    refreshEstimates();
   });
   syncSettingsUI();
 }

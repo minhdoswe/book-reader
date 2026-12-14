@@ -39,6 +39,9 @@ export const toc = {
   start: async (id, body) => (await sendJson(`books/${enc(id)}/toc`, 'POST', body)).json(),
 };
 
+/** The address the reader opens a book's PDF from (PDF.js fetches the parts it needs). */
+export const fileUrl = (id) => `/api/books/${enc(id)}/file`;
+
 export const db = {
   async get(store, id) {
     if (store === 'books') {
@@ -64,7 +67,7 @@ export const db = {
   put(store, v) {
     if (store === 'books') {
       // the cover is only sent when it's new image data (not the URL we got back)
-      const { cover, hasCover, hasFile, ...rest } = v;
+      const { cover, hasCover, hasFile, textVersion, ...rest } = v;
       const body = typeof cover === 'string' && cover.startsWith('data:') ? { ...rest, cover } : rest;
       const text = JSON.stringify(body);
       // keepalive lets progress saves finish even while the tab is closing

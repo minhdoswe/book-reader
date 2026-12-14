@@ -26,9 +26,93 @@ export { pdfjsLib };
 
 export const EXTRACT_VERSION = 5; // bump to invalidate cached extractions
 
-export async function loadPdf(data) {
+/* ---------------------------------------------------------------------
+   Opening a PDF from the server in parts (HTTP Range requests), so the
+   page being read shows as soon as its bytes arrive instead of after the
+   whole file. The app hands PDF.js the parts itself: PDF.js only fetches
+   ranges on its own when the first response carries a Content-Length,
+   and Next.js always drops that header from route responses.
+   --------------------------------------------------------------------- */
+
+const CHUNK = 256 * 1024;
+const notSignedIn = () => { window.location.reload(); return new Error('not signed in'); };
+
+/** Bytes [begin, end) of the file, retried a few times on a bad connection. */
+async function fetchRange(url, begin, end, signal) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fetch(url, { headers: { Range: `bytes=${begin}-${end - 1}` }, credentials: 'same-origin', signal });
+      if (r.status === 401) throw notSignedIn();
+      if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
+      return new Uint8Array(await r.arrayBuffer());
+    } catch (err) {
+      if (signal.aborted || attempt >= 3 || err.message === 'not signed in') throw err;
+      await new Promise((res) => setTimeout(res, 500 * 2 ** attempt));
+    }
+  }
+}
+
+class ServerFile extends pdfjsLib.PDFDataRangeTransport {
+  constructor(url, length, initial, onDemand, onError) {
+    // with onDemand nothing more arrives in order: only the ranges PDF.js asks for
+    super(length, initial, onDemand);
+    this.url = url;
+    this.ctrl = new AbortController();
+    this.onError = onError;
+  }
+
+  requestDataRange(begin, end) {
+    fetchRange(this.url, begin, end, this.ctrl.signal).then(
+      (bytes) => this.onDataRange(begin, bytes),
+      (err) => { if (!this.ctrl.signal.aborted) { console.warn('pdf range', begin, end, err); this.onError?.(err); } },
+    );
+  }
+
+  /** The rest of the file in order, in the background (PDF.js still fetches what the screen needs first). */
+  async streamFrom(from) {
+    try {
+      const r = await fetch(this.url, { headers: { Range: `bytes=${from}-` }, credentials: 'same-origin', signal: this.ctrl.signal });
+      if (r.status !== 206) throw new Error(`HTTP ${r.status}`);
+      const reader = r.body.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        this.onDataProgressiveRead(value);
+      }
+      this.onDataProgressiveDone();
+    } catch (err) {
+      // pages are then fetched one range at a time, as they are needed
+      if (!this.ctrl.signal.aborted) console.warn('pdf download', err);
+    }
+  }
+
+  abort() { this.ctrl.abort(); }
+}
+
+/**
+ * Open a PDF from its bytes, or from the server by `url`, in parts. With `onDemand`
+ * (the book's text is saved) only the parts of the pages shown are ever downloaded;
+ * otherwise the rest of the file follows in the background, for reading every page.
+ * `onNetworkError` is told when a part could not be fetched.
+ */
+export async function loadPdf(data, { url = null, onDemand = false, onNetworkError = null } = {}) {
+  let src = { data };
+  if (url) {
+    const first = await fetch(url, { headers: { Range: `bytes=0-${CHUNK - 1}` }, credentials: 'same-origin' });
+    if (first.status === 401) throw notSignedIn();
+    if (!first.ok) throw new Error(`HTTP ${first.status}`);
+    const total = first.status === 206 ? Number(/\/(\d+)\s*$/.exec(first.headers.get('Content-Range') || '')?.[1]) : NaN;
+    const bytes = new Uint8Array(await first.arrayBuffer());
+    if (total > bytes.length) {
+      const range = new ServerFile(url, total, bytes, onDemand, onNetworkError);
+      src = { range, rangeChunkSize: CHUNK, disableStream: onDemand, disableAutoFetch: onDemand };
+      if (!onDemand) range.streamFrom(bytes.length);
+    } else {
+      src = { data: bytes }; // the whole file came at once (a small file, or the range was ignored)
+    }
+  }
   // fontExtraProperties keeps each font's name, which tells bold and italic apart
-  const task = pdfjsLib.getDocument({ data, fontExtraProperties: true });
+  const task = pdfjsLib.getDocument({ ...src, fontExtraProperties: true });
   const pdf = await task.promise;
   // pdf.js v6 dropped PDFDocumentProxy.destroy(); free the worker via the loading task
   pdf.close = () => task.destroy();
