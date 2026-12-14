@@ -813,21 +813,23 @@ async function peekAiToc(token) {
 }
 const fromAi = (it) => ({ title: it.title, depth: it.level, page: it.page, top: null });
 
-/* DeepSeek's table of contents: built on the server once per book (the first time its
-   text is ready, so right after an upload), then kept. */
-async function loadAiToc(token, { force = false } = {}) {
+/* DeepSeek's table of contents: the server builds it once per book, when the book's text
+   is first saved (right after it is added), and keeps it. Opening a book only reads it
+   (and waits if that first build is still running). DeepSeek is asked again only when the
+   reader presses the button, which is offered only when there is no list to keep. */
+async function loadAiToc(token, { build = false } = {}) {
   const id = R.book.id;
   try {
-    await R.textSaved?.catch(() => {}); // the server builds it from the saved text
-    await R.outlineReady; // and is shown the PDF's bookmarks
-    let st = force ? { status: 'none' } : await toc.get(id);
-    if (token !== R.token) return;
-    const outline = (R.outline || []).map((o) => ({ title: o.title, page: o.page, depth: o.depth }));
-    if (st.status === 'none' || st.status === 'failed') st = await toc.start(id, { outline, force });
-    // the text is still on its way to the server: ask again in a moment
-    for (let i = 0; st.status === 'notext' && i < 20 && token === R.token; i++) {
-      await new Promise((r) => setTimeout(r, 3000));
-      st = await toc.start(id, { outline, force });
+    await R.textSaved?.catch(() => {}); // saving the text is what starts the build
+    let st;
+    if (build) {
+      await R.outlineReady; // DeepSeek is shown the PDF's bookmarks
+      if (token !== R.token) return;
+      const outline = (R.outline || []).map((o) => ({ title: o.title, page: o.page, depth: o.depth }));
+      st = await toc.start(id, { outline, force: true });
+      if (st.status === 'notext') st = { status: 'failed', error: 'the book\'s text is not saved yet; open the book again' };
+    } else {
+      st = await toc.get(id);
     }
     const t0 = Date.now();
     while (st.status === 'working' && token === R.token && Date.now() - t0 < 10 * 60000) {
@@ -885,11 +887,11 @@ function showTocSource() {
   const st = R.aiState?.status;
   const preparing = R.pages.filter(Boolean).length < N();
   const html = st === 'none' && preparing ? 'DeepSeek will write the table of contents once the book\'s text is ready.'
+    : st === 'none' ? 'DeepSeek has not written a table of contents for this book · <button type="button" data-toc="build">Write it</button>'
     : st === 'working' ? '<span class="spinner"></span> DeepSeek is writing the table of contents…'
-    : st === 'ready' && R.aiToc && R.aiState.error ? `Table of contents by DeepSeek. Rebuilding failed (${esc(R.aiState.error)}) · <button type="button" data-toc="rebuild">Try again</button>`
-      : st === 'ready' && R.aiToc ? 'Table of contents by DeepSeek · <button type="button" data-toc="rebuild">Rebuild</button>'
-      : st === 'ready' ? 'DeepSeek found no chapters in this book · <button type="button" data-toc="rebuild">Try again</button>'
-        : st === 'failed' ? `DeepSeek could not build the contents${R.aiState.error ? ` (${esc(R.aiState.error)})` : ''} · <button type="button" data-toc="rebuild">Try again</button>`
+    : st === 'ready' && R.aiToc ? 'Table of contents by DeepSeek'
+      : st === 'ready' ? 'DeepSeek found no chapters in this book · <button type="button" data-toc="build">Try again</button>'
+        : st === 'failed' ? `DeepSeek could not build the contents${R.aiState.error ? ` (${esc(R.aiState.error)})` : ''} · <button type="button" data-toc="build">Try again</button>`
           : st === 'disabled' ? 'DeepSeek is off: add <code>DEEPSEEK_API_KEY=…</code> to <code>.env</code> and restart the app.'
             : '';
   el.hidden = !html;
@@ -897,10 +899,10 @@ function showTocSource() {
 }
 
 $('#toc-source').addEventListener('click', (e) => {
-  if (!e.target.closest('[data-toc="rebuild"]') || !R.pdf) return;
+  if (!e.target.closest('[data-toc="build"]') || !R.pdf) return;
   R.aiState = { status: 'working' };
   refreshContents();
-  loadAiToc(R.token, { force: true });
+  loadAiToc(R.token, { build: true });
 });
 
 /* =====================================================================
