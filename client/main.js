@@ -1,7 +1,7 @@
 // (CSS is loaded by app/layout.js)
-import { db, hashFile, setSaveErrorHandler, logout } from './db.js';
+import { db, toc, hashFile, setSaveErrorHandler, logout } from './db.js';
 import { migrateLocalBooks } from './migrate.js';
-import { loadPdf, extractPage, EXTRACT_VERSION, pdfjsLib } from './pdfText.js';
+import { loadPdf, extractPage, resolveDest, EXTRACT_VERSION, pdfjsLib } from './pdfText.js';
 import { settings, saveSettings, applySettings, setTheme, toggleDark, FONTS } from './settings.js';
 import { lookup, renderResult, cambridgeUrl } from './dictionary.js';
 import { paintParagraph, selectionToParts, newId } from './highlights.js';
@@ -145,6 +145,7 @@ const R = {
   ready: [],          // ready[n] = { promise, resolve }
   highlights: new Map(),
   byPara: new Map(),  // "page:para" -> [hl]
+  edges: new Map(),   // running header/footer text -> the pages it was seen on
   current: 1,
   textSecs: [],
   origSecs: [],
@@ -210,6 +211,7 @@ async function openBook(id) {
   setMode(settings.mode);
   goToPage(startPage, { offset: startOffset });
   startExtraction(token);
+  R.outlineReady = loadOutline(token);
   const reapply = async () => {
     await document.fonts.ready; // the book font changes line heights once it has loaded
     if (token !== R.token || !R.restoring) return;
@@ -235,9 +237,11 @@ function closeReader() {
   R.observer = null;
   R.figObserver?.disconnect();
   R.figObserver = null;
+  R.figResize?.disconnect();
+  R.figResize = null;
   R.pdf?.close();
   Object.assign(R, {
-    book: null, pdf: null, pages: [], ready: [], highlights: new Map(), byPara: new Map(),
+    book: null, pdf: null, pages: [], ready: [], highlights: new Map(), byPara: new Map(), edges: new Map(), outline: null, printedToc: null, aiToc: null, aiState: null, aiAsked: false, textSaved: null,
     textSecs: [], origSecs: [], rendered: new Set(), origBase: null, restoring: false,
   });
   textView.innerHTML = '';
@@ -270,6 +274,10 @@ function buildTextSkeleton() {
       renderFigure(e.target);
     }
   }, { root: vp, rootMargin: '800px 0px' });
+  // a drawn picture keeps its words lined up when the column width or font size changes
+  R.figResize = new ResizeObserver((entries) => {
+    for (const e of entries) if (e.target.baseWidth) e.target.style.setProperty('--k', e.target.clientWidth / e.target.baseWidth);
+  });
   const frag = document.createDocumentFragment();
   R.textSecs = [null];
   for (let n = 1; n <= N(); n++) {
@@ -286,11 +294,95 @@ function buildTextSkeleton() {
 function makeBlock(n, j, b) {
   const el = document.createElement(b.type === 'h' ? 'h3' : 'p');
   el.className = 'blk';
+  if (b.a) el.classList.add(`al-${b.a}`);
+  if (b.ind) el.classList.add(`ind-${b.ind}`);
+  if (b.bx) el.classList.add('boxed');
   el.dataset.page = n;
   el.dataset.para = j;
-  paintParagraph(el, b.text, R.byPara.get(`${n}:${j}`), b.s);
-  if (b.fig) el.hidden = true; // label inside a picture: the picture shows it
+  paintParagraph(el, b.text, R.byPara.get(`${n}:${j}`), b.s, linksOf(b));
+  if (b.fig) el.hidden = true; // text inside a drawing or table: shown (and selectable) in the picture
+  if (b.edge) {
+    el.dataset.edge = edgeKey(b.text);
+    if (isRunning(el.dataset.edge)) el.classList.add('running');
+  }
   return el;
+}
+
+/* Running headers and footers ("12  THE DICTATOR'S HANDBOOK") repeat at the
+   top or bottom of page after page; once one has been seen on 3 pages within 8
+   pages it is hidden everywhere, so the text flows from page to page. (A chapter
+   label such as "Chapter 4" also repeats, but far apart, so it stays.) */
+// compared by their letters only (page numbers change, and may sit on either side), and
+// by their first 16 letters too (a header may end in the section name: "MY BOOK 03 / THE MODEL").
+// Short lines ("Chapter 4", "Version 2.16") are never treated as headers.
+const edgeKey = (text) => text.toLowerCase().replace(/[^\p{L}]+/gu, '');
+const edgeKeys = (key) => (key.length < 12 ? [] : key.length > 24 ? [key, `${key.slice(0, 16)}…`] : [key]);
+const repeats = (pages) => pages.some((p, i) => i + 2 < pages.length && pages[i + 2] - p <= 8);
+const isRunning = (key) => edgeKeys(key).some((k) => repeats(R.edges.get(k) || []));
+
+function countEdges(n, blocks) {
+  const keys = new Set(blocks.filter((b) => b.edge && !b.fig).flatMap((b) => edgeKeys(edgeKey(b.text))));
+  let changed = false;
+  for (const k of keys) {
+    const pages = R.edges.get(k) || [];
+    const was = repeats(pages);
+    pages.push(n);
+    pages.sort((a, b) => a - b);
+    R.edges.set(k, pages);
+    if (!was && repeats(pages)) changed = true;
+  }
+  if (changed) {
+    for (const el of textView.querySelectorAll('.blk[data-edge]')) if (isRunning(el.dataset.edge)) el.classList.add('running');
+  }
+}
+
+/* Highlights are stored against a paragraph number and character range. When
+   a newer version of the text extraction splits a page differently, find each
+   highlight's text again and move it there (splitting it if it now spans two
+   paragraphs). */
+function reanchorHighlights(n, blocks) {
+  const list = [...R.highlights.values()].filter((h) => h.page === n);
+  if (!list.length) return;
+  const flat = (t) => t.replace(/\s/g, ' ');
+  const texts = blocks.map((b) => (b.type === 'img' ? '' : flat(b.text)));
+  const starts = [];
+  let all = '';
+  texts.forEach((t, j) => { starts[j] = all.length; all += t + ' '; });
+  const blockAt = (i) => { let j = 0; while (j + 1 < starts.length && starts[j + 1] <= i) j++; return j; };
+  for (const h of list) {
+    const want = flat(h.text || '');
+    if (!want || texts[h.para]?.slice(h.start, h.end) === want) continue; // still in place
+    let best = null;
+    for (let i = all.indexOf(want); i >= 0; i = all.indexOf(want, i + 1)) {
+      const j = blockAt(i);
+      const cost = Math.abs(j - h.para) * 1e6 + Math.abs(i - starts[j] - h.start);
+      if (!best || cost < best.cost) best = { i, cost };
+    }
+    if (!best) {
+      // the text itself changed: keep the highlight in the list, but don't paint it on the wrong words
+      const k = `${h.page}:${h.para}`;
+      const rest = (R.byPara.get(k) || []).filter((x) => x.id !== h.id);
+      if (rest.length) R.byPara.set(k, rest); else R.byPara.delete(k);
+      continue;
+    }
+    const end = best.i + want.length;
+    const parts = [];
+    for (let j = blockAt(best.i); j <= blockAt(end - 1); j++) {
+      let a = Math.max(best.i, starts[j]) - starts[j];
+      let e = Math.min(end, starts[j] + texts[j].length) - starts[j];
+      while (a < e && texts[j][a] === ' ') a++;
+      while (e > a && texts[j][e - 1] === ' ') e--;
+      if (e > a) parts.push({ para: j, start: a, end: e, text: blocks[j].text.slice(a, e) });
+    }
+    if (!parts.length) continue;
+    unindexHighlight(h);
+    h.group ||= h.id;
+    parts.forEach((p, k) => {
+      const rec = k === 0 ? Object.assign(h, p) : { ...h, ...p, id: newId() };
+      indexHighlight(rec);
+      db.put('highlights', rec);
+    });
+  }
 }
 
 /* A picture from the PDF: a placeholder of the right shape, drawn from the
@@ -316,7 +408,9 @@ async function renderFigure(fig) {
     if (token !== R.token) return;
     const box = fig.box;
     const viewport = page.getViewport({ scale: (fig.clientWidth || 300) / (box[2] - box[0]) });
-    const [ax, ay, bx, by] = viewport.convertToViewportRectangle(box);
+    // (pdf.js v6 has no convertToViewportRectangle)
+    const [ax, ay] = viewport.convertToViewportPoint(box[0], box[1]);
+    const [bx, by] = viewport.convertToViewportPoint(box[2], box[3]);
     const left = Math.min(ax, bx), top = Math.min(ay, by);
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const canvas = document.createElement('canvas');
@@ -331,8 +425,33 @@ async function renderFigure(fig) {
     fig.style.aspectRatio = ''; // the canvas has the true shape (rotated pages)
     fig.replaceChildren(canvas);
     fig.classList.add('ready');
+    fig.baseWidth = fig.clientWidth;
+    fig.style.setProperty('--k', 1);
+    R.figResize?.observe(fig);
+
+    // the picture's own words, invisible on top of it: they can be selected, copied and looked up
+    const content = await page.getTextContent();
+    if (token !== R.token) return;
+    const inBox = (it) => {
+      const [, , , , x, y] = it.transform;
+      return x >= box[0] - 2 && x <= box[2] + 2 && y >= box[1] - 2 && y <= box[3] + 2;
+    };
+    const items = content.items.filter((it) => it.str !== undefined && inBox(it));
+    if (!items.some((it) => it.str.trim())) return;
+    const holder = document.createElement('div');
+    holder.className = 'fig-text';
+    holder.style.width = `${viewport.width}px`;
+    holder.style.height = `${viewport.height}px`;
+    holder.style.setProperty('--x', `${-left}px`);
+    holder.style.setProperty('--y', `${-top}px`);
+    holder.style.setProperty('--scale-factor', viewport.scale);
+    const tl = document.createElement('div');
+    tl.className = 'textLayer';
+    holder.append(tl);
+    fig.append(holder);
+    await new pdfjsLib.TextLayer({ textContentSource: { ...content, items }, container: tl, viewport }).render();
   } catch (err) {
-    console.warn('picture on page', n, err);
+    console.warn('picture on page', n, err?.name, err?.message);
   }
 }
 
@@ -354,6 +473,8 @@ function pageElements(n, blocks) {
 }
 
 function fillPage(n, blocks) {
+  reanchorHighlights(n, blocks);
+  countEdges(n, blocks);
   R.pages[n] = blocks;
   const sec = R.textSecs[n];
   if (!sec) return;
@@ -366,8 +487,7 @@ function fillPage(n, blocks) {
   if (blocks.length) {
     body.append(...pageElements(n, blocks));
   } else {
-    body.innerHTML = `<div class="no-text">This page has no selectable text (it may be a picture or a scanned page).
-      <button class="btn" data-action="view-original">View original page</button></div>`;
+    body.innerHTML = '<div class="blank-page">Blank page</div>';
   }
   sec.classList.add('loaded');
   // keep the reader's position steady when a page above the viewport grows/shrinks
@@ -381,23 +501,328 @@ async function startExtraction(token) {
   if (token !== R.token) return;
   if (cached?.v === EXTRACT_VERSION && cached.pages?.length === total) {
     cached.pages.forEach((blocks, i) => fillPage(i + 1, blocks));
+    bookTextReady();
     return;
   }
   const order = [...new Set([R.current, R.current + 1, R.current + 2, ...Array.from({ length: total }, (_, i) => i + 1)])]
     .filter((n) => n >= 1 && n <= total);
-  let done = 0;
+  let done = 0, failed = false;
   for (const n of order) {
     if (token !== R.token) return;
     let blocks = [];
-    try { blocks = await extractPage(R.pdf, n); } catch (err) { console.warn('page', n, err); }
+    try {
+      blocks = await extractPage(R.pdf, n);
+    } catch (err) {
+      // show the page as a picture rather than leave a hole; try again next time the book opens
+      console.warn('page', n, err);
+      failed = true;
+      blocks = await R.pdf.getPage(n).then((p) => [{ type: 'img', box: [...p.view] }], () => []);
+    }
     if (token !== R.token) return;
     fillPage(n, blocks);
     done++;
     if (done % 5 === 0 || done === total) setStatus(done < total ? `Preparing text ${done}/${total}` : '');
+    if (done % 25 === 0) refreshContents(); // chapters found so far
   }
   setStatus('');
-  db.put('textcache', { id: R.book.id, v: EXTRACT_VERSION, pages: R.pages.slice(1) });
+  if (!failed) R.textSaved = db.put('textcache', { id: R.book.id, v: EXTRACT_VERSION, pages: R.pages.slice(1) });
+  bookTextReady();
 }
+
+/* =====================================================================
+   CONTENTS: the book's chapters and sections, and links inside the text
+   ===================================================================== */
+
+const linksOf = (b) => (b.auto ? [...(b.ln || []), ...b.auto] : b.ln);
+
+/** The PDF's own bookmarks (outline), if it has them. */
+async function loadOutline(token) {
+  const items = [];
+  try {
+    const walk = async (nodes, depth) => {
+      for (const node of nodes || []) {
+        const title = String(node.title || '').replace(/\s+/g, ' ').trim();
+        const to = node.dest ? await resolveDest(R.pdf, node.dest) : null;
+        if (title && to) items.push({ title, depth: Math.min(depth, 3), page: to.page, top: to.top });
+        await walk(node.items, depth + 1);
+      }
+    };
+    await walk(await R.pdf.getOutline(), 0);
+  } catch (err) {
+    console.warn('outline', err);
+  }
+  if (token !== R.token) return;
+  R.outline = items;
+  refreshContents();
+}
+
+/** A block's words without its note numbers (superscripts). */
+function plainText(b) {
+  let t = b.text;
+  const sups = (b.s || []).filter((r) => /sup/.test(r[2])).sort((x, y) => y[0] - x[0]);
+  for (const [a, z] of sups) t = t.slice(0, a) + t.slice(z);
+  return t;
+}
+
+/** Without bookmarks: the headings found in the text, the biggest ones at the top level. */
+function headingItems() {
+  const out = [];
+  R.pages.forEach((blocks, n) => blocks?.forEach((b) => {
+    if (b.type !== 'h' || b.fig || (b.edge && isRunning(edgeKey(b.text)))) return;
+    const title = plainText(b).replace(/\s+/g, ' ').trim();
+    if ((title.match(/\p{L}/gu) || []).length < 3 || title.length > 120) return;
+    out.push({ title, page: n, top: b.box[1], z: b.z || 1.2 });
+  }));
+  const sizes = [...new Set(out.map((i) => Math.round(i.z * 5) / 5))].sort((a, b) => b - a);
+  for (const i of out) {
+    i.depth = /^(part|chapter|book)\b/i.test(i.title) ? 0 : Math.min(2, sizes.indexOf(Math.round(i.z * 5) / 5));
+  }
+  return out;
+}
+
+// DeepSeek's table of contents, else the PDF's bookmarks, else the book's own printed
+// contents page, else the headings found in the text
+const contentsItems = () => (R.aiToc?.length ? R.aiToc
+  : R.outline?.length ? R.outline : R.printedToc?.length >= 5 ? R.printedToc : headingItems());
+
+function refreshContents() {
+  if ($('#contents-panel').hidden || !R.pdf) return;
+  const items = contentsItems();
+  R.tocItems = items;
+  const current = currentChapter(items);
+  const q = $('#toc-filter').value.trim().toLowerCase();
+  const shown = items.map((it, i) => [it, i]).filter(([it]) => !q || it.title.toLowerCase().includes(q));
+  const reading = R.pages.filter(Boolean).length < N();
+  showTocSource();
+  $('#toc-list').innerHTML = shown.length
+    ? shown.map(([it, i]) => `<a href="#" class="toc-item d${it.depth}${i === current ? ' current' : ''}" data-i="${i}">
+        <span class="toc-title">${esc(it.title)}</span><span class="toc-page">${it.page}</span></a>`).join('')
+      + (reading && !R.outline?.length && !R.aiToc ? '<p class="hint">Still reading the book: more chapters will appear.</p>' : '')
+    : `<p class="hint">${q ? 'No chapter matches.' : reading ? 'Reading the book to find its chapters…' : 'This book has no chapters or headings to list.'}</p>`;
+  if (!q) $('#toc-list .current')?.scrollIntoView({ block: 'center' });
+}
+
+/** The chapter being read: the last one that starts at or before this page. */
+function currentChapter(items) {
+  let current = -1;
+  items.forEach((it, i) => { if (it.page <= R.current && (current < 0 || it.page >= items[current].page)) current = i; });
+  return current;
+}
+
+function markCurrentChapter() {
+  if ($('#contents-panel').hidden || !R.tocItems) return;
+  const i = currentChapter(R.tocItems);
+  const was = $('#toc-list .current');
+  if (was && +was.dataset.i === i) return;
+  was?.classList.remove('current');
+  const now = $(`#toc-list .toc-item[data-i="${i}"]`);
+  now?.classList.add('current');
+  const list = $('#toc-list');
+  if (now && !list.matches(':hover')) {
+    const r = now.getBoundingClientRect(), l = list.getBoundingClientRect();
+    if (r.top < l.top || r.bottom > l.bottom) list.scrollTop += r.top - l.top - l.height / 2;
+  }
+}
+
+/** Go to a place in the book: a page, and the height on it (PDF units) where a chapter starts. */
+async function jumpTo(page, top = null) {
+  userMoved();
+  page = clamp(page, 1, N());
+  if (settings.mode !== 'text') {
+    const offset = top == null || !R.origBase ? 0 : clamp(1 - top / R.origBase.height, 0, 0.95);
+    goToPage(page, { offset });
+    return;
+  }
+  goToPage(page);
+  textView.querySelectorAll('.blk.arrived').forEach((x) => x.classList.remove('arrived'));
+  if (top == null) return;
+  await R.ready[page]?.promise;
+  // the text block at that height (or the first one below it)
+  let best = null;
+  R.pages[page]?.forEach((b, j) => {
+    if (b.type === 'img' || b.fig || !b.box) return;
+    if (b.box[1] <= top + 4 && (!best || b.box[1] > best.top)) best = { top: b.box[1], j };
+  });
+  const el = best && R.textSecs[page]?.querySelector(`.blk[data-para="${best.j}"]`);
+  if (!el || el.classList.contains('running')) return;
+  requestAnimationFrame(() => {
+    vp.scrollTop += el.getBoundingClientRect().top - vp.getBoundingClientRect().top - 16;
+    pinPage(page);
+    el.classList.remove('arrived');
+    void el.offsetWidth;
+    el.classList.add('arrived');
+  });
+}
+
+$('#toc-list').addEventListener('click', (e) => {
+  const a = e.target.closest('.toc-item');
+  if (!a) return;
+  e.preventDefault();
+  const it = R.tocItems?.[+a.dataset.i];
+  if (!it) return;
+  jumpTo(it.page, it.top);
+  if (window.innerWidth < 700) closePanels();
+  else { $$('.toc-item.current').forEach((x) => x.classList.remove('current')); a.classList.add('current'); }
+});
+$('#toc-filter').addEventListener('input', refreshContents);
+
+// links in the text: contents entries, note references, web addresses
+textView.addEventListener('click', (e) => {
+  const a = e.target.closest('a.pdf-link[data-page]');
+  if (!a || !window.getSelection()?.isCollapsed) return;
+  e.preventDefault();
+  jumpTo(+a.dataset.page, a.dataset.top === '' ? null : +a.dataset.top);
+});
+
+/* A contents page without links of its own: its entries that match a heading
+   later in the book become links to it (only on pages with several matches).
+   Those entries, in order, also make the chapter list when there are no bookmarks. */
+const CHAPTER_WORD = /^(chapter|part|book|section|lesson|unit)\s+([\divxlc]+|[a-z]+)\b\s*[-–—:.]?\s*/i;
+const tocTitle = (t) => {
+  t = t.replace(/(\s*[.·…])+\s*\d+\s*$/, '').trim(); // dot leaders and a page number
+  if (t.split(/\s+/).length >= 3) t = t.replace(/\s+\d+$/, '');
+  return t;
+};
+const tocKey = (t) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+function linkContentsPages() {
+  const heads = new Map(); // key → headings with it, in book order
+  for (const h of headingItems()) {
+    const k = tocKey(h.title);
+    if (k.length >= 6) heads.set(k, [...(heads.get(k) || []), h]);
+  }
+  if (!heads.size) return;
+  // the first heading after the contents page with this title ("Chapter 8 - The People in
+  // Revolt" may be headed just "The People in Revolt" in the text, and in full in the notes)
+  const target = (line, n) => {
+    const t = tocTitle(line);
+    const keys = [tocKey(t), tocKey(t.replace(CHAPTER_WORD, ''))].filter((k) => k.length >= 6);
+    let best = null;
+    for (const k of keys) for (const h of heads.get(k) || []) {
+      if (h.page > n && (!best || h.page < best.page || (h.page === best.page && h.top > best.top))) best = h;
+    }
+    return best && { h: best, title: t };
+  };
+  const printed = [];
+  let lastTarget = 0;
+  R.pages.forEach((blocks, n) => {
+    if (!blocks) return;
+    const found = new Map();
+    const entries = [];
+    blocks.forEach((b, j) => {
+      if (b.type === 'img' || b.fig || b.ln?.length) return;
+      let off = 0;
+      for (const line of b.text.split('\n')) {
+        const m = target(line, n);
+        if (m) {
+          found.set(j, [...(found.get(j) || []), [off, off + line.length, m.h.page, m.h.top]]);
+          entries.push({ title: m.title, page: m.h.page, top: m.h.top, chapter: CHAPTER_WORD.test(m.title) });
+        }
+        off += line.length + 1;
+      }
+    });
+    if (entries.length < 3) return;
+    for (const [j, links] of found) {
+      blocks[j].auto = links;
+      repaint(n, j);
+    }
+    // the contents pages are the ones before the chapters they list
+    if (!printed.length || n < lastTarget) {
+      printed.push(...entries);
+      lastTarget = Math.max(lastTarget, ...entries.map((e) => e.page));
+    }
+  });
+  // sections sit under their chapter; what comes before the first chapter stays at the top
+  let inChapter = false;
+  R.printedToc = printed.map((e) => {
+    inChapter ||= e.chapter;
+    return { title: e.title, page: e.page, top: e.top, depth: inChapter && !e.chapter ? 1 : 0 };
+  });
+}
+
+/** Every page's text is in: chapters can be listed and contents pages linked. */
+function bookTextReady() {
+  linkContentsPages();
+  refreshContents();
+  if (!R.aiAsked) {
+    R.aiAsked = true;
+    loadAiToc(R.token);
+  }
+}
+
+/* DeepSeek's table of contents: built on the server once per book (the first time its
+   text is ready, so right after an upload), then kept. */
+async function loadAiToc(token, { force = false } = {}) {
+  const id = R.book.id;
+  try {
+    await R.textSaved?.catch(() => {}); // the server builds it from the saved text
+    await R.outlineReady; // and is shown the PDF's bookmarks
+    let st = force ? { status: 'none' } : await toc.get(id);
+    if (token !== R.token) return;
+    if (st.status === 'none' || st.status === 'failed') {
+      const outline = (R.outline || []).map((o) => ({ title: o.title, page: o.page, depth: o.depth }));
+      st = await toc.start(id, { outline, force });
+    }
+    const t0 = Date.now();
+    while (st.status === 'working' && token === R.token && Date.now() - t0 < 10 * 60000) {
+      R.aiState = st;
+      refreshContents();
+      await new Promise((r) => setTimeout(r, 3000));
+      st = await toc.get(id);
+    }
+    if (token !== R.token) return;
+    R.aiState = st;
+    if (st.status === 'ready' && st.items?.length) R.aiToc = placeAiToc(st.items);
+    refreshContents();
+  } catch (err) {
+    console.warn('contents', err?.message);
+    if (token === R.token) { R.aiState = { status: 'failed', error: 'could not reach the server' }; refreshContents(); }
+  }
+}
+
+/** Each entry goes to its heading: found on the page DeepSeek named (or next to it). */
+function placeAiToc(items) {
+  const key = (t) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  const headingLike = (b) => b.type === 'h' || (b.s || []).some(([s, e, st]) => /b/.test(st) && e - s >= b.text.trim().length * 0.9);
+  return items.map((it) => {
+    const wants = [...new Set([it.title, it.title.replace(CHAPTER_WORD, ''), it.title.replace(/^[^:]{1,30}:\s*/, '')].map(key))]
+      .filter((w) => w.length >= 3);
+    const fits = (b) => {
+      const k = key(plainText(b));
+      return k.length >= 3 && wants.some((w) => k === w
+        || (k.startsWith(w) && k.length <= w.length * 1.5 + 10)
+        || (w.startsWith(k) && k.length >= Math.min(8, w.length))
+        || (w.includes(k) && k.length >= 8));
+    };
+    for (const p of [it.page, it.page + 1, it.page - 1, it.page + 2]) {
+      const blocks = (R.pages[p] || []).filter((b) => b.text && b.type !== 'img' && !b.fig && b.text.length < 400);
+      const b = blocks.find((x) => headingLike(x) && fits(x)) || blocks.find(fits);
+      if (b) return { title: it.title, depth: it.level, page: p, top: b.box[1] };
+    }
+    return { title: it.title, depth: it.level, page: it.page, top: null };
+  });
+}
+
+/** One line above the list: where the chapters come from, and DeepSeek's progress. */
+function showTocSource() {
+  const el = $('#toc-source');
+  const st = R.aiState?.status;
+  const html = st === 'working' ? '<span class="spinner"></span> DeepSeek is writing the table of contents…'
+    : st === 'ready' && R.aiToc && R.aiState.error ? `Table of contents by DeepSeek. Rebuilding failed (${esc(R.aiState.error)}) · <button type="button" data-toc="rebuild">Try again</button>`
+      : st === 'ready' && R.aiToc ? 'Table of contents by DeepSeek · <button type="button" data-toc="rebuild">Rebuild</button>'
+      : st === 'ready' ? 'DeepSeek found no chapters in this book · <button type="button" data-toc="rebuild">Try again</button>'
+        : st === 'failed' ? `DeepSeek could not build the contents${R.aiState.error ? ` (${esc(R.aiState.error)})` : ''} · <button type="button" data-toc="rebuild">Try again</button>`
+          : '';
+  el.hidden = !html;
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+
+$('#toc-source').addEventListener('click', (e) => {
+  if (!e.target.closest('[data-toc="rebuild"]') || !R.pdf) return;
+  R.aiState = { status: 'working' };
+  refreshContents();
+  loadAiToc(R.token, { force: true });
+});
 
 /* =====================================================================
    ORIGINAL (PDF) VIEW
@@ -532,6 +957,13 @@ function goToPage(n, { offset = 0 } = {}) {
   const sec = activeSecs()[n];
   if (!sec) return;
   vp.scrollTop = settings.layout === 'paged' && offset <= 0 ? 0 : sec.offsetTop - 12 + offset * sec.offsetHeight;
+  pinPage(n);
+}
+
+/* After going to a page on purpose it stays the current page until the reader scrolls
+   on, even when it is a short one (a chapter's title page) with the next one in view. */
+function pinPage(n) {
+  R.pin = { page: n, top: vp.scrollTop };
 }
 
 function setCurrent(n) {
@@ -539,6 +971,7 @@ function setCurrent(n) {
   const input = $('#page-input');
   if (document.activeElement !== input) input.value = n;
   $('#progress-bar').style.width = `${(n / N()) * 100}%`;
+  markCurrentChapter();
   saveProgress();
 }
 
@@ -577,7 +1010,8 @@ vp.addEventListener('scroll', () => {
     scrollRaf = 0;
     if (!R.pdf) return;
     if (settings.layout === 'scroll') {
-      const n = pageAt(vp.scrollTop + vp.clientHeight * 0.3);
+      if (R.pin && Math.abs(vp.scrollTop - R.pin.top) > vp.clientHeight * 0.25) R.pin = null;
+      const n = R.pin ? R.pin.page : pageAt(vp.scrollTop + vp.clientHeight * 0.3);
       if (n !== R.current) setCurrent(n);
     }
     saveProgress(); // remember the position inside the page too
@@ -622,7 +1056,7 @@ function unindexHighlight(h) {
 function repaint(page, para) {
   const el = R.textSecs[page]?.querySelector(`.blk[data-para="${para}"]`);
   const block = R.pages[page]?.[para];
-  if (el && block) paintParagraph(el, block.text, R.byPara.get(`${page}:${para}`), block.s);
+  if (el && block) paintParagraph(el, block.text, R.byPara.get(`${page}:${para}`), block.s, linksOf(block));
 }
 
 function addHighlight(parts, color) {
@@ -887,6 +1321,7 @@ function togglePanel(id) {
   closePanels();
   panel.hidden = !open;
   if (open && id === '#highlights-panel') refreshHighlightsPanel();
+  if (open && id === '#contents-panel') refreshContents();
   if (open && id === '#settings-panel') syncSettingsUI();
 }
 
@@ -954,6 +1389,7 @@ document.addEventListener('click', (e) => {
     case 'next': step(1); break;
     case 'settings': togglePanel('#settings-panel'); break;
     case 'highlights': togglePanel('#highlights-panel'); break;
+    case 'contents': togglePanel('#contents-panel'); break;
     case 'close-panel': closePanels(); break;
     case 'close-dict': dictPopup.hidden = true; break;
     case 'view-original': setMode('original'); break;

@@ -33,6 +33,12 @@ function write(promise) {
 
 const withCover = (b) => b && ({ ...b, cover: b.hasCover ? `/api/books/${enc(b.id)}/cover` : null });
 
+/** The table of contents DeepSeek builds on the server (see lib/toc.js). */
+export const toc = {
+  get: async (id) => (await api(`books/${enc(id)}/toc`)).json(),
+  start: async (id, body) => (await sendJson(`books/${enc(id)}/toc`, 'POST', body)).json(),
+};
+
 export const db = {
   async get(store, id) {
     if (store === 'books') {

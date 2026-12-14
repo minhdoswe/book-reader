@@ -96,6 +96,8 @@ PDF files are stored on disk (`DATA_DIR`, `/data` in Docker). Everything else is
 - **🌓** switches between light and dark.
 - **Select text, then right-click**: *Translate (define)*, *Highlight* (4 colours), *Remove highlight*, *Copy*.
 - **On a phone or tablet**: long-press a word (drag the handles to select more) and lift your finger; the same menu appears under the selection. Tap a highlight to recolour or remove it.
+- **☰ Contents** lists the book's chapters and sections. Click one to go to it; "Find a chapter…" filters the list. Entries on the book's own contents page, and links inside the PDF, can be clicked too.
+- **DeepSeek table of contents** (optional): put `DEEPSEEK_API_KEY=…` in `.env` and restart the app. The first time a book's text is ready (right after an upload), the server sends DeepSeek the book's headings, its printed contents pages and its bookmarks (not the whole text) and saves the table of contents it writes. *Rebuild* in the Contents panel asks again. Without a key the list comes from the PDF's bookmarks, its printed contents page or the headings found in the text.
 - **🖍** lists all highlights. Click one to jump to it.
 - **Keyboard**: ← / → change page, `d` defines the selection, `h` highlights it yellow, `Esc` closes popups.
 

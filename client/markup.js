@@ -31,6 +31,7 @@ export const MARKUP = /* html */ `
         <button data-mode="text" class="active">Text</button>
         <button data-mode="original">Original</button>
       </div>
+      <button class="icon-btn" data-action="contents" title="Contents: chapters and sections">☰</button>
       <button class="icon-btn" data-action="highlights" title="My highlights">🖍</button>
       <button class="icon-btn" data-action="settings" title="Font &amp; reading style">Aa</button>
       <button class="icon-btn" data-action="toggle-dark" title="Toggle dark / light mode">🌓</button>
@@ -119,6 +120,17 @@ export const MARKUP = /* html */ `
       </div>
 
       <p class="hint">Font, size and spacing apply to <b>Text</b> mode. <b>Original</b> mode shows the PDF exactly as printed (dark themes invert it).</p>
+    </aside>
+
+    <!-- Contents panel -->
+    <aside id="contents-panel" class="panel" hidden>
+      <div class="panel-head">
+        <h3>Contents</h3>
+        <button class="icon-btn" data-action="close-panel">✕</button>
+      </div>
+      <input id="toc-filter" class="toc-filter" type="search" placeholder="Find a chapter…" autocomplete="off" />
+      <div id="toc-source" class="toc-source" hidden></div>
+      <nav id="toc-list" class="toc-list"></nav>
     </aside>
 
     <!-- Highlights panel -->
