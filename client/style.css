@@ -179,7 +179,30 @@ button { font: inherit; color: inherit; cursor: pointer; }
   border: 1px solid var(--border);
   transition: transform 0.15s;
 }
-.book-card:hover .cover, .book-card:focus-visible .cover { transform: translateY(-3px); }
+/* Hover effects only where there is a real pointer: on an iPhone a hover that reveals
+   something (the ✕ below) takes the first tap, and the book opens only on the second. */
+@media (hover: hover) {
+  .book-card:hover .cover { transform: translateY(-3px); }
+  .book-card:hover .del { opacity: 1; }
+}
+.book-card:focus-visible .cover { transform: translateY(-3px); }
+/* opening: the tap shows at once while the PDF downloads */
+.book-card.opening { cursor: progress; }
+.book-card.opening .cover { position: relative; }
+.book-card.opening .cover::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 30px;
+  height: 30px;
+  border: 3px solid #fff;
+  border-top-color: transparent;
+  border-radius: 50%;
+  filter: drop-shadow(0 0 3px rgb(0 0 0 / 0.6));
+  animation: toc-spin 0.8s linear infinite;
+}
+.book-card.opening .cover img, .book-card.opening .cover-ph { opacity: 0.6; }
 .cover img { width: 100%; height: 100%; object-fit: cover; object-position: top; display: block; }
 .cover-ph { height: 100%; display: grid; place-items: center; color: var(--muted); font-weight: 700; }
 .book-name {
@@ -208,7 +231,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
   opacity: 0;
   transition: opacity 0.15s;
 }
-.book-card:hover .del, .book-card:focus-within .del { opacity: 1; }
+.book-card:focus-visible .del, .book-card .del:focus-visible { opacity: 1; }
+/* touch screens have no hover: the ✕ is always there (removing still asks first) */
+@media (hover: none) { .book-card .del { opacity: 0.85; } }
 
 /* ---------------- Reader ---------------- */
 .viewport {

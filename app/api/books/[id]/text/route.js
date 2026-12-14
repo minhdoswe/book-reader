@@ -17,8 +17,8 @@ export const PUT = withAuth(async (req, ctx) => {
   const { v, pages, outline } = await req.json();
   if (!Number.isInteger(v) || !Array.isArray(pages)) return json({ error: 'invalid body' }, 400);
   await textCache.put(id, v, pages);
-  // a new book's text: DeepSeek writes its table of contents, once (nothing if it was
-  // ever built). Awaited only until the build is under way, so the reader sees it working.
+  // a new book's text: DeepSeek writes its table of contents (nothing if a list is saved).
+  // Awaited only until the build is under way, so the reader sees it working.
   await startToc(id, { outline: cleanOutline(outline) }).catch((err) => console.error('[toc]', err.message));
   return json({ ok: true });
 });

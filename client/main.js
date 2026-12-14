@@ -69,6 +69,7 @@ async function renderCover(pdf) {
 
 async function importFiles(files) {
   let lastId = null;
+  const added = [];
   for (const file of files) {
     if (!/pdf$/i.test(file.type) && !/\.pdf$/i.test(file.name)) { toast(`${file.name} is not a PDF`); continue; }
     toast(`Importing ${file.name}…`, 60000);
@@ -93,6 +94,7 @@ async function importFiles(files) {
         await db.put('files', { id, blob: file });
       }
       lastId = id;
+      if (!existing) added.push({ id, file });
       toast(`Added ${file.name}`);
     } catch (err) {
       console.error(err);
@@ -101,6 +103,37 @@ async function importFiles(files) {
   }
   await renderShelf();
   if (files.length === 1 && lastId) openBook(lastId);
+  // books added but not opened: read their text now, so DeepSeek writes their contents
+  // right after the upload (the opened book does this itself)
+  else for (const b of added) prepareQueue.push(b);
+  prepareInBackground();
+}
+
+/* Reading a book's text in the background and saving it, as opening the book would.
+   Saving the text is what has the server ask DeepSeek for the table of contents. */
+const prepareQueue = [];
+let preparingInBackground = false;
+async function prepareInBackground() {
+  if (preparingInBackground) return;
+  preparingInBackground = true;
+  while (prepareQueue.length) {
+    const { id, file } = prepareQueue.shift();
+    let pdf;
+    try {
+      if (await db.get('textcache', id)) continue; // already done (e.g. the book was opened)
+      pdf = await loadPdf(new Uint8Array(await file.arrayBuffer()));
+      const pages = [];
+      for (let n = 1; n <= pdf.numPages; n++) pages.push(await extractPage(pdf, n));
+      const outline = (await readOutline(pdf)).map((o) => ({ title: o.title, page: o.page, depth: o.depth }));
+      if (!(await db.get('textcache', id))) await db.put('textcache', { id, v: EXTRACT_VERSION, pages, outline });
+    } catch (err) {
+      // the text is read when the book is opened instead
+      console.warn('prepare', file.name, err);
+    } finally {
+      pdf?.close();
+    }
+  }
+  preparingInBackground = false;
 }
 
 $('#file-input').addEventListener('change', (e) => { importFiles([...e.target.files]); e.target.value = ''; });
@@ -164,7 +197,25 @@ function deferred() {
   return { promise, resolve };
 }
 
+/* Open a book from the shelf. The card shows a spinner at once (the PDF can take a few
+   seconds to download on a phone), and more taps on it meanwhile are ignored. */
+let openingId = null;
 async function openBook(id) {
+  if (openingId === id) return;
+  openingId = id;
+  const card = [...document.querySelectorAll('.book-card')].find((c) => c.dataset.id === id);
+  card?.classList.add('opening');
+  try {
+    await loadBook(id);
+  } finally {
+    if (openingId === id) openingId = null;
+    card?.classList.remove('opening');
+  }
+}
+
+async function loadBook(id) {
+  // the saved table of contents is asked for at once, alongside the book and its PDF
+  const savedToc = toc.get(id).catch(() => null);
   const [book, file] = await Promise.all([db.get('books', id), db.get('files', id)]);
   if (!book || !file) { toast('Book not found'); return; }
   closeReader();
@@ -212,7 +263,7 @@ async function openBook(id) {
   goToPage(startPage, { offset: startOffset });
   startExtraction(token);
   R.outlineReady = loadOutline(token);
-  peekAiToc(token);
+  peekAiToc(token, savedToc);
   const reapply = async () => {
     await document.fonts.ready; // the book font changes line heights once it has loaded
     if (token !== R.token || !R.restoring) return;
@@ -544,23 +595,29 @@ const linksOf = (b) => (b.auto ? [...(b.ln || []), ...b.auto] : b.ln);
 
 /** The PDF's own bookmarks (outline), if it has them. */
 async function loadOutline(token) {
+  const items = await readOutline(R.pdf);
+  if (token !== R.token) return;
+  R.outline = items;
+  refreshContents();
+}
+
+/** A PDF's bookmarks, tidied: [{ title, depth, page, top }]. */
+async function readOutline(pdf) {
   const items = [];
   try {
     const walk = async (nodes, depth) => {
       for (const node of nodes || []) {
         const title = String(node.title || '').replace(/\s+/g, ' ').trim();
-        const to = node.dest ? await resolveDest(R.pdf, node.dest) : null;
+        const to = node.dest ? await resolveDest(pdf, node.dest) : null;
         if (title && to) items.push({ title, depth: Math.min(depth, 3), page: to.page, top: to.top });
         await walk(node.items, depth + 1);
       }
     };
-    await walk(await R.pdf.getOutline(), 0);
+    await walk(await pdf.getOutline(), 0);
   } catch (err) {
     console.warn('outline', err);
   }
-  if (token !== R.token) return;
-  R.outline = tidyOutline(items);
-  refreshContents();
+  return tidyOutline(items);
 }
 
 const FRONT_MATTER = /^(title( page)?|half[- ]?title( page)?|copyright( page)?|epigraph|dedication|cover( page)?|frontispiece|also by\b.*|(table of )?contents|praise for\b.*|newsletter|about the publisher)$/i;
@@ -801,11 +858,11 @@ function bookTextReady() {
   });
 }
 
-/** Opening a book: whether DeepSeek is on, and its contents if already built. */
-async function peekAiToc(token) {
+/** Opening a book: its saved contents (shown at once), or whether DeepSeek is on. */
+async function peekAiToc(token, savedToc) {
   try {
-    const st = await toc.get(R.book.id);
-    if (token !== R.token || R.aiState) return;
+    const st = await savedToc;
+    if (!st || token !== R.token || R.aiState) return;
     R.aiState = st;
     if (st.status === 'ready' && st.items?.length) R.aiToc = placeEntries(st.items.map(fromAi));
     refreshContents();
@@ -813,23 +870,25 @@ async function peekAiToc(token) {
 }
 const fromAi = (it) => ({ title: it.title, depth: it.level, page: it.page, top: null });
 
-/* DeepSeek's table of contents: the server builds it once per book, when the book's text
-   is first saved (right after it is added), and keeps it. Opening a book only reads it
-   (and waits if that first build is still running). DeepSeek is asked again only when the
-   reader presses the button, which is offered only when there is no list to keep. */
-async function loadAiToc(token, { build = false } = {}) {
+/* DeepSeek's table of contents. The server asks DeepSeek when the book's text is first
+   saved (right after the upload) and saves the list; from then on the saved list is
+   shown and DeepSeek is never asked about that book again. If that first try failed or
+   found nothing, opening the book tries once more; after that it is never asked again. */
+async function loadAiToc(token, { tryNow = false } = {}) {
   const id = R.book.id;
   try {
-    await R.textSaved?.catch(() => {}); // saving the text is what starts the build
-    let st;
-    if (build) {
+    await R.textSaved?.catch(() => {}); // saving the text is what starts the first try
+    let st = await toc.get(id);
+    if (token !== R.token) return;
+    const hasList = st.status === 'ready' && st.items?.length;
+    // one try per opening: when the text was saved just now, the server made it already
+    // (the Try now button asks anyway; the server still allows only two tries in all)
+    if (!hasList && (tryNow || !R.textSaved) && (st.status === 'none' || st.retry)) {
       await R.outlineReady; // DeepSeek is shown the PDF's bookmarks
       if (token !== R.token) return;
       const outline = (R.outline || []).map((o) => ({ title: o.title, page: o.page, depth: o.depth }));
-      st = await toc.start(id, { outline, force: true });
-      if (st.status === 'notext') st = { status: 'failed', error: 'the book\'s text is not saved yet; open the book again' };
-    } else {
-      st = await toc.get(id);
+      st = await toc.start(id, { outline });
+      if (st.status === 'notext') st = { status: 'failed', retry: true, error: 'the book\'s text is not saved yet' };
     }
     const t0 = Date.now();
     while (st.status === 'working' && token === R.token && Date.now() - t0 < 10 * 60000) {
@@ -844,7 +903,7 @@ async function loadAiToc(token, { build = false } = {}) {
     refreshContents();
   } catch (err) {
     console.warn('contents', err?.message);
-    if (token === R.token) { R.aiState = { status: 'failed', error: err?.message || 'could not reach the server' }; refreshContents(); }
+    if (token === R.token) { R.aiState = { status: 'failed', retry: true, error: err?.message || 'could not reach the server' }; refreshContents(); }
   }
 }
 
@@ -887,11 +946,11 @@ function showTocSource() {
   const st = R.aiState?.status;
   const preparing = R.pages.filter(Boolean).length < N();
   const html = st === 'none' && preparing ? 'DeepSeek will write the table of contents once the book\'s text is ready.'
-    : st === 'none' ? 'DeepSeek has not written a table of contents for this book · <button type="button" data-toc="build">Write it</button>'
     : st === 'working' ? '<span class="spinner"></span> DeepSeek is writing the table of contents…'
     : st === 'ready' && R.aiToc ? 'Table of contents by DeepSeek'
-      : st === 'ready' ? 'DeepSeek found no chapters in this book · <button type="button" data-toc="build">Try again</button>'
-        : st === 'failed' ? `DeepSeek could not build the contents${R.aiState.error ? ` (${esc(R.aiState.error)})` : ''} · <button type="button" data-toc="build">Try again</button>`
+      : (st === 'ready' || st === 'failed') && R.aiState.retry ? `${st === 'ready' ? 'DeepSeek found no chapters in this book' : `DeepSeek could not build the contents${R.aiState.error ? ` (${esc(R.aiState.error)})` : ''}`}. It will try once more next time you open the book · <button type="button" data-toc="build">Try now</button>`
+      : st === 'ready' ? 'DeepSeek found no chapters in this book, twice: it won\'t be asked again.'
+        : st === 'failed' ? `DeepSeek could not build the contents${R.aiState.error ? ` (${esc(R.aiState.error)})` : ''}, twice: it won\'t be asked again.`
           : st === 'disabled' ? 'DeepSeek is off: add <code>DEEPSEEK_API_KEY=…</code> to <code>.env</code> and restart the app.'
             : '';
   el.hidden = !html;
@@ -902,7 +961,7 @@ $('#toc-source').addEventListener('click', (e) => {
   if (!e.target.closest('[data-toc="build"]') || !R.pdf) return;
   R.aiState = { status: 'working' };
   refreshContents();
-  loadAiToc(R.token, { build: true });
+  loadAiToc(R.token, { tryNow: true });
 });
 
 /* =====================================================================
