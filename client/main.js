@@ -141,7 +141,7 @@ const R = {
   token: 0,
   book: null,
   pdf: null,
-  pages: [],          // pages[n] = [{type,text}] (1-based)
+  pages: [],          // pages[n] = text blocks, then pictures (see pdfText.js; 1-based)
   ready: [],          // ready[n] = { promise, resolve }
   highlights: new Map(),
   byPara: new Map(),  // "page:para" -> [hl]
@@ -233,6 +233,8 @@ function closeReader() {
   R.token++;
   R.observer?.disconnect();
   R.observer = null;
+  R.figObserver?.disconnect();
+  R.figObserver = null;
   R.pdf?.close();
   Object.assign(R, {
     book: null, pdf: null, pages: [], ready: [], highlights: new Map(), byPara: new Map(),
@@ -261,6 +263,13 @@ function setStatus(s) { $('#load-status').textContent = s; }
    ===================================================================== */
 
 function buildTextSkeleton() {
+  R.figObserver = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      R.figObserver.unobserve(e.target);
+      renderFigure(e.target);
+    }
+  }, { root: vp, rootMargin: '800px 0px' });
   const frag = document.createDocumentFragment();
   R.textSecs = [null];
   for (let n = 1; n <= N(); n++) {
@@ -279,8 +288,69 @@ function makeBlock(n, j, b) {
   el.className = 'blk';
   el.dataset.page = n;
   el.dataset.para = j;
-  paintParagraph(el, b.text, R.byPara.get(`${n}:${j}`));
+  paintParagraph(el, b.text, R.byPara.get(`${n}:${j}`), b.s);
+  if (b.fig) el.hidden = true; // label inside a picture: the picture shows it
   return el;
+}
+
+/* A picture from the PDF: a placeholder of the right shape, drawn from the
+   page itself when it comes near the screen. */
+function makeFigure(n, f) {
+  const fig = document.createElement('figure');
+  fig.className = 'pdf-fig';
+  fig.dataset.page = n;
+  const [x0, y0, x1, y1] = f.box;
+  fig.box = f.box;
+  // ~10 PDF points per em: pictures grow and shrink with the reading font size
+  fig.style.width = `min(100%, ${((x1 - x0) / 10).toFixed(1)}em)`;
+  fig.style.aspectRatio = `${x1 - x0} / ${y1 - y0}`;
+  R.figObserver?.observe(fig);
+  return fig;
+}
+
+async function renderFigure(fig) {
+  const token = R.token;
+  const n = +fig.dataset.page;
+  try {
+    const page = await R.pdf.getPage(n);
+    if (token !== R.token) return;
+    const box = fig.box;
+    const viewport = page.getViewport({ scale: (fig.clientWidth || 300) / (box[2] - box[0]) });
+    const [ax, ay, bx, by] = viewport.convertToViewportRectangle(box);
+    const left = Math.min(ax, bx), top = Math.min(ay, by);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(Math.abs(bx - ax) * dpr));
+    canvas.height = Math.max(1, Math.round(Math.abs(by - ay) * dpr));
+    await page.render({
+      canvasContext: canvas.getContext('2d'),
+      viewport,
+      transform: [dpr, 0, 0, dpr, -left * dpr, -top * dpr],
+    }).promise;
+    if (token !== R.token) return;
+    fig.style.aspectRatio = ''; // the canvas has the true shape (rotated pages)
+    fig.replaceChildren(canvas);
+    fig.classList.add('ready');
+  } catch (err) {
+    console.warn('picture on page', n, err);
+  }
+}
+
+/** Text blocks in reading order, with each picture placed before the first block below it. */
+function pageElements(n, blocks) {
+  const text = [];
+  const figs = [];
+  blocks.forEach((b, j) => (b.type === 'img' ? figs.push(b) : text.push([b, j])));
+  const before = text.map(() => []);
+  const after = [];
+  for (const f of figs) {
+    const [fx0, , fx1, fy1] = f.box;
+    const below = ([b]) => b.box && !b.fig && b.box[1] <= fy1 + 2;
+    let i = text.findIndex((t) => below(t) && t[0].box[2] > fx0 && t[0].box[0] < fx1); // same column
+    if (i < 0) i = text.findIndex(below);
+    (i < 0 ? after : before[i]).push(makeFigure(n, f));
+  }
+  return [...text.flatMap(([b, j], i) => [...before[i], makeBlock(n, j, b)]), ...after];
 }
 
 function fillPage(n, blocks) {
@@ -294,7 +364,7 @@ function fillPage(n, blocks) {
   const body = sec.querySelector('.page-body');
   body.innerHTML = '';
   if (blocks.length) {
-    blocks.forEach((b, j) => body.append(makeBlock(n, j, b)));
+    body.append(...pageElements(n, blocks));
   } else {
     body.innerHTML = `<div class="no-text">This page has no selectable text (it may be a picture or a scanned page).
       <button class="btn" data-action="view-original">View original page</button></div>`;
@@ -552,7 +622,7 @@ function unindexHighlight(h) {
 function repaint(page, para) {
   const el = R.textSecs[page]?.querySelector(`.blk[data-para="${para}"]`);
   const block = R.pages[page]?.[para];
-  if (el && block) paintParagraph(el, block.text, R.byPara.get(`${page}:${para}`));
+  if (el && block) paintParagraph(el, block.text, R.byPara.get(`${page}:${para}`), block.s);
 }
 
 function addHighlight(parts, color) {
