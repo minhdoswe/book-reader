@@ -1561,7 +1561,9 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) saveP
 let lastSaveError = 0;
 setSaveErrorHandler((err) => {
   console.error('save failed', err);
-  if (Date.now() - lastSaveError > 5000) toast(`Couldn't save to the server (${err.message}). Check your connection.`, 5000);
+  // fetch fails with a TypeError only when the server can't be reached at all
+  const offline = err instanceof TypeError;
+  if (Date.now() - lastSaveError > 5000) toast(`Couldn't save to the server (${err.message}).${offline ? ' Check your connection.' : ''}`, 5000);
   lastSaveError = Date.now();
 });
 
