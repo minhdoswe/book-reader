@@ -1,7 +1,7 @@
 # Production:   docker compose up -d --build
 # Development:  docker compose up -d db      (just the database, for npm run dev)
 #
-# Reads APP_PASSWORD, POSTGRES_PASSWORD and DOMAIN from .env next to this file.
+# Reads POSTGRES_PASSWORD, DOMAIN and APP_PASSWORD or the OIDC_* settings from .env next to this file.
 
 services:
   db:
@@ -29,7 +29,12 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgres://bookreader:${POSTGRES_PASSWORD}@db:5432/bookreader
-      APP_PASSWORD: ${APP_PASSWORD:?set APP_PASSWORD in .env}
+      APP_PASSWORD: ${APP_PASSWORD:-} # only when single sign-on is off
+      # Single sign-on through Keycloak (see /keycloak). Empty OIDC_ISSUER = password login.
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-bookreader}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      APP_URL: ${APP_URL:-https://${DOMAIN}}
       TRUST_PROXY: "1" # Caddy is in front
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-} # optional: builds each book's table of contents
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}

@@ -1,11 +1,14 @@
 import { clientIp, isHttps, json } from '../../../lib/api.js';
 import {
-  SESSION_COOKIE, isBanned, passwordMatches, recordFailure, clearFailures, createSession, sessionMaxAge,
+  SESSION_COOKIE, isBanned, passwordMatches, recordFailure, clearFailures, createSession, sessionCookieOptions,
 } from '../../../lib/auth.js';
+import { ssoEnabled } from '../../../lib/oidc.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function POST(req) {
+  // With single sign-on the password login is off: Keycloak handles logins
+  if (ssoEnabled()) return json({ error: 'log in through the login server' }, 404);
   const ip = clientIp(req);
   const ua = req.headers.get('user-agent');
   try {
@@ -19,13 +22,7 @@ export async function POST(req) {
       await clearFailures(ip);
       const token = await createSession(ip, ua);
       const res = json({ ok: true });
-      res.cookies.set(SESSION_COOKIE, token, {
-        httpOnly: true,
-        sameSite: 'strict',
-        secure: isHttps(req),
-        path: '/',
-        maxAge: sessionMaxAge(),
-      });
+      res.cookies.set(SESSION_COOKIE, token, sessionCookieOptions(isHttps(req)));
       return res;
     }
 

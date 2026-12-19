@@ -1,8 +1,40 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
-export default function Login() {
+export default function Login({ sso = false, reason = null }) {
+  return sso ? <SsoLogin reason={reason} /> : <PasswordLogin />;
+}
+
+const SSO_MESSAGES = {
+  signed_out: 'You are signed out.',
+  unreachable: "The login server can't be reached. Try again in a moment.",
+  failed: "Signing in didn't work. Try again.",
+};
+
+/** Single sign-on: go straight to the login server, unless we just came back from it with a reason to stop. */
+function SsoLogin({ reason }) {
+  useEffect(() => {
+    if (!reason) window.location.replace('/api/auth/login');
+  }, [reason]);
+
+  return (
+    <main className="login">
+      <div className="login-card">
+        <div className="login-logo">📖</div>
+        <h1>Book Reader</h1>
+        <p className="login-sub">{reason ? (SSO_MESSAGES[reason] || SSO_MESSAGES.failed) : 'Signing you in…'}</p>
+        {reason && (
+          <button className="login-btn" type="button" onClick={() => window.location.assign('/api/auth/login')}>
+            Sign in
+          </button>
+        )}
+      </div>
+    </main>
+  );
+}
+
+function PasswordLogin() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [banned, setBanned] = useState(false);

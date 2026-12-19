@@ -100,8 +100,11 @@ export const db = {
 export const saveSettingsRemote = (data) => write(sendJson('settings', 'PUT', data, { keepalive: true }));
 
 export async function logout() {
-  await fetch('/api/logout', { method: 'POST' }).catch(() => {});
-  window.location.reload();
+  const res = await fetch('/api/logout', { method: 'POST' }).catch(() => null);
+  const { redirect } = (await res?.json().catch(() => null)) || {};
+  // with single sign-on, also sign out of the login server
+  if (redirect) window.location.assign(redirect);
+  else window.location.reload();
 }
 
 export async function hashFile(file) {
